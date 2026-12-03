@@ -387,23 +387,18 @@ fn describe_texts() {
         address: Address(1),
         tag: "t".into(),
     });
-    assert!(other.contains("AddTag"));
+    assert_eq!(other, "Add tag t at 0x1");
 }
 
 #[test]
-fn describe_never_splits_a_multibyte_character() {
-    // The generic branch truncates a Debug string; non-ASCII text must
-    // not make it cut inside a character.
-    for n in 1..80 {
-        for ch in ['é', 'я', '日', '😀'] {
-            let note: String = std::iter::repeat_n(ch, n).collect();
-            let text = describe(&Operation::Bookmark {
-                address: Address(0x1000),
-                note: Some(note),
-            });
-            assert!(text.len() <= 84, "bounded: {} bytes", text.len());
-        }
-    }
+fn describe_bookmark_omits_the_note() {
+    assert_eq!(
+        describe(&Operation::Bookmark {
+            address: Address(0x1000),
+            note: Some("éя日😀".repeat(80)),
+        }),
+        "Bookmark 0x1000"
+    );
 }
 
 // ---------------------------------------------------------- 6. status

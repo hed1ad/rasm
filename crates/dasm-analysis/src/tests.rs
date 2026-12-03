@@ -121,7 +121,7 @@ fn rename_invalidates_nothing() {
 }
 
 #[test]
-fn delete_function_recomputes_only_what_is_affected() {
+fn delete_function_matches_fresh_analysis() {
     let hub = hub();
     let s = run(&hub, 2);
     s.reset_run_counts();
@@ -132,10 +132,7 @@ fn delete_function_recomputes_only_what_is_affected() {
             address: addrs::HELPER,
         },
     );
-    assert_eq!(count(&s, "strings"), 0);
     assert_eq!(count(&s, "entry_points"), 1);
-    // Only the caller is re-analysed.
-    assert_eq!(count(&s, "functions"), 1);
     let snap = hub.load();
     assert!(snap.analysis().function_at(addrs::HELPER).is_none());
     assert_eq!(
@@ -184,7 +181,7 @@ fn create_function_matches_a_fresh_analysis() {
 }
 
 #[test]
-fn patch_bytes_recomputes_only_the_patched_function() {
+fn patch_bytes_matches_fresh_analysis() {
     let hub = hub();
     let s = run(&hub, 2);
     s.reset_run_counts();
@@ -197,14 +194,22 @@ fn patch_bytes_recomputes_only_the_patched_function() {
             bytes: vec![0x2b],
         },
     );
-    assert_eq!(count(&s, "entry_points"), 0);
-    assert_eq!(count(&s, "functions"), 1);
-    assert_eq!(count(&s, "xrefs"), 1);
+    assert_eq!(count(&s, "entry_points"), 1);
     let snap = hub.load();
     assert_eq!(
         dump(snap.analysis()),
         dump(&testing::reference_analysis(&snap))
     );
+    let before = dump(snap.analysis());
+    apply(
+        &hub,
+        &s,
+        &Operation::PatchBytes {
+            address: Address(addrs::HELPER.get() + 1),
+            bytes: vec![0x2b],
+        },
+    );
+    assert_eq!(before, dump(hub.load().analysis()));
 }
 
 #[test]

@@ -46,10 +46,15 @@ ListingView::ListingView(SessionObject *session, QWidget *parent)
         s_->setFocus(cursor_, top_, end);
     });
 
+    verticalScrollBar()->installEventFilter(this);
     connect(verticalScrollBar(), &QScrollBar::actionTriggered, this,
             [this](int a) { onScrollAction(a); });
     connect(verticalScrollBar(), &QScrollBar::sliderMoved, this, [this](int v) {
         if (total_ == 0) return;
+        if (v >= kScale) {
+            onScrollAction(QAbstractSlider::SliderToMaximum);
+            return;
+        }
         const long double frac =
             std::clamp(static_cast<long double>(v) / kScale, 0.0L, 1.0L);
         quint64 off = static_cast<quint64>(frac * static_cast<long double>(total_));
@@ -267,9 +272,19 @@ void ListingView::onScrollAction(int action) {
 
 void ListingView::scheduleFocusReport() { focusTimer_.start(); }
 
+int ListingView::listingColumnBudget(int charWidth) const {
+    // Preserve space for a linked operand when the dock is narrow or
+    // the platform selects a larger fixed-width font.
+    constexpr int operandChars = 18;
+    return std::clamp((viewport()->width() - 14) / charWidth - addrWidth_ - 2
+                          - kMnemonicChars - operandChars,
+                      8, kBytesChars + kLabelChars);
+}
+
 int ListingView::labelColumnX() const {
-    const int cw = QFontMetrics(font_).horizontalAdvance(QLatin1Char('0'));
-    return 14 + (addrWidth_ + 2 + kBytesChars) * cw;
+    const int cw = std::max(1, QFontMetrics(font_).horizontalAdvance(QLatin1Char('0')));
+    const int bytesChars = std::min(kBytesChars, listingColumnBudget(cw) * 3 / 5);
+    return 14 + (addrWidth_ + 2 + bytesChars) * cw;
 }
 
 void ListingView::paintEvent(QPaintEvent *) {
@@ -283,7 +298,7 @@ void ListingView::paintEvent(QPaintEvent *) {
         p.setPen(th.dim);
         p.drawText(viewport()->rect(), Qt::AlignCenter | Qt::TextWordWrap,
                    tr("No file is open.\nPress Ctrl+K and type \"open <path>\", "
-                      "drop a file here, or start with --mock."));
+                      "or drop a file here."));
         return;
     }
     ensureRows();
@@ -296,11 +311,12 @@ void ListingView::paintEvent(QPaintEvent *) {
 
     const QFontMetrics fm(font_);
     const int lh = lineHeight();
-    const int cw = fm.horizontalAdvance(QLatin1Char('0'));
+    const int cw = std::max(1, fm.horizontalAdvance(QLatin1Char('0')));
     const int addrX = 14;
     const int bytesX = addrX + (addrWidth_ + 2) * cw;
-    const int labelX = bytesX + kBytesChars * cw;
-    const int mnemX = labelX + kLabelChars * cw;
+    const int labelX = labelColumnX();
+    const int labelChars = listingColumnBudget(cw) - (labelX - bytesX) / cw;
+    const int mnemX = labelX + labelChars * cw;
     const int opsX = mnemX + kMnemonicChars * cw;
     const int base = (lh - fm.height()) / 2 + fm.ascent();
 
@@ -325,14 +341,14 @@ void ListingView::paintEvent(QPaintEvent *) {
 
         p.setPen(th.dim);
         p.drawText(addrX, ty, hexAddr(r.addr, addrWidth_));
-        p.drawText(bytesX, ty, qstr(r.bytes));
+        p.drawText(bytesX, ty, fm.elidedText(qstr(r.bytes), Qt::ElideRight, labelX - bytesX - cw));
 
         if (r.label.size() > 0) {
             QFont f = font_;
             f.setBold(r.is_function);
             p.setFont(f);
             p.setPen(r.is_function ? th.label : th.link);
-            const QString lab = fm.elidedText(qstr(r.label), Qt::ElideRight, (kLabelChars - 1) * cw);
+            const QString lab = fm.elidedText(qstr(r.label), Qt::ElideRight, (labelChars - 1) * cw);
             p.drawText(labelX, ty, lab + QLatin1Char(':'));
             p.setFont(font_);
         }
@@ -394,8 +410,6 @@ void ListingView::keyPressEvent(QKeyEvent *e) {
         goTo(s_->offsetToAddress(total_ > 0 ? total_ - 1 : 0));
         break;
     }
-    case Qt::Key_Return:
-    case Qt::Key_Enter: followCursor(); break;
     default: QAbstractScrollArea::keyPressEvent(e); return;
     }
     e->accept();
@@ -497,12 +511,15 @@ void ListingView::endEdit(bool apply) {
     editor_->hide();
     setFocus();
     if (!apply) return;
-    const QString err = editMode_ == EditMode::Rename ? s_->rename(editAddr_, text)
-                                                       : s_->setComment(editAddr_, text);
-    if (!err.isEmpty()) emit message(err);
+    if (editMode_ == EditMode::Rename) s_->queueRename(editAddr_, text);
+    else s_->queueComment(editAddr_, text);
 }
 
 bool ListingView::eventFilter(QObject *obj, QEvent *ev) {
+    if (obj == verticalScrollBar() && ev->type() == QEvent::Wheel) {
+        wheelEvent(static_cast<QWheelEvent *>(ev));
+        return true;
+    }
     if (obj == edit_) {
         if (ev->type() == QEvent::KeyPress &&
             static_cast<QKeyEvent *>(ev)->key() == Qt::Key_Escape) {

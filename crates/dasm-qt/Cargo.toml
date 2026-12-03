@@ -10,8 +10,11 @@ publish.workspace = true
 [lib]
 crate-type = ["staticlib", "rlib"]
 
+[features]
+test_hooks = ["dasm-core/mock"]
+
 [dependencies]
-dasm-core = { workspace = true, features = ["mock"] }
+dasm-core = { workspace = true }
 dasm-elf = { workspace = true }
 dasm-x86 = { workspace = true }
 dasm-analysis = { workspace = true }
@@ -19,6 +22,9 @@ dasm-db = { workspace = true }
 cxx = { workspace = true }
 cxx-qt = { workspace = true }
 cxx-qt-lib = { workspace = true }
+
+[dev-dependencies]
+dasm-core = { workspace = true, features = ["mock"] }
 
 [build-dependencies]
 cxx-qt-build = { workspace = true }

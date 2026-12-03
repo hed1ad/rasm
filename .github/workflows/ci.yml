@@ -43,7 +43,7 @@ jobs:
         run: pacman -Syu --noconfirm --needed rust gcc clang git
       - name: Install toolchain (Debian)
         if: matrix.os == 'debian13'
-        # Debian's rustc is older than our MSRV (1.88): use rustup stable.
+        # Debian's rustc is older than our MSRV (1.89): use rustup stable.
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates curl git pkg-config
@@ -73,6 +73,14 @@ jobs:
         env:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc --no-deps --all-features --locked
+
+  msrv:
+    name: Rust 1.89
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.89.0 --profile minimal
+      - run: cargo +1.89.0 check --locked
 
   golden:
     name: QA golden tests (arch)
@@ -186,7 +194,7 @@ jobs:
           else echo "present=false" >> "$GITHUB_OUTPUT"; echo "::notice::ui/ not present yet (owned by Frontend); skipping UI build"; fi
       - name: Configure UI
         if: steps.cfg.outputs.present == 'true'
-        run: cmake -S ui -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo
+        run: cmake -S ui -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DDASM_TEST_HOOKS=ON
       - name: Build UI
         if: steps.cfg.outputs.present == 'true'
         run: cmake --build build --parallel

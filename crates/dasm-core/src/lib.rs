@@ -59,8 +59,8 @@ pub use insn::{
     DecodedInsn, Flow, InsnRef, NoSymbols, RenderedInsn, SymbolLookup, Target, Token, TokenKind,
 };
 pub use journal::{
-    EntryState, JOURNAL_FORMAT_VERSION, Journal, JournalEntry, JournalEvent, MAX_JOURNAL_ENTRIES,
-    MAX_SEQ, OpMeta, OpSource, UndoScope, resolve_author,
+    EntryState, JOURNAL_FORMAT_VERSION, Journal, JournalEntry, JournalEvent, MAX_JOURNAL_BYTES,
+    MAX_JOURNAL_ENTRIES, MAX_SEQ, OpMeta, OpSource, UndoScope, resolve_author,
 };
 pub use loader::{Limits, LoadOptions, Loader, Registry, sha256};
 pub use memory::{MemoryMap, MemoryRegion, Permissions, SharedBytes};

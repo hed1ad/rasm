@@ -3,8 +3,7 @@
 use std::sync::Arc;
 
 use dasm_core::{
-    Address, AnalysisDelta, AnalysisPass, ChangeKind, Error, Granularity, PassContext, PassId,
-    PassScope,
+    Address, AnalysisDelta, AnalysisPass, Error, Granularity, PassContext, PassId, PassScope,
 };
 
 /// What one pass invocation produced.
@@ -17,6 +16,7 @@ pub(crate) struct StageOutput {
     /// Functions whose "returns" status the result depends on, with the
     /// status observed (function passes).
     pub(crate) deps: Vec<(Address, bool)>,
+    pub(crate) descent_steps: usize,
 }
 
 /// A pass as the scheduler runs it.
@@ -61,5 +61,4 @@ impl Stage for Generic {
 pub(crate) struct PassInfo {
     pub(crate) id: PassId,
     pub(crate) granularity: Granularity,
-    pub(crate) invalidated_by: Vec<ChangeKind>,
 }

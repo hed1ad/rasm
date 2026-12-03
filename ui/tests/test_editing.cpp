@@ -3,7 +3,9 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QSignalSpy>
+#include <QScopeGuard>
 #include <QTest>
+#include <QTemporaryDir>
 
 #include "ListPanel.h"
 #include "ListingView.h"
@@ -151,10 +153,10 @@ private slots:
 
     void invalidNameIsReportedNotApplied() {
         QTest::keyClick(lv_, Qt::Key_N);
-        QSignalSpy msg(lv_, &ListingView::message);
+        QSignalSpy msg(s_, &SessionObject::errorOccurred);
         editor()->setText(QStringLiteral("two words"));
         QTest::keyClick(editor(), Qt::Key_Return);
-        QCOMPARE(msg.count(), 1);
+        QTRY_COMPARE(msg.count(), 1);
         QVERIFY(!msg.at(0).at(0).toString().isEmpty());
         QCOMPARE(nameAt(0x401010), QStringLiteral("main"));
         QVERIFY(!lv_->editing());
@@ -198,6 +200,42 @@ private slots:
         QVERIFY(lv_->editing());
         QTest::keyClick(editor(), Qt::Key_Escape);
         QVERIFY(!lv_->editing());
+    }
+
+    void queuedEditsSurviveRealProjectReopen() {
+        QTemporaryDir data;
+        QVERIFY(data.isValid());
+        const auto previous = qgetenv("XDG_DATA_HOME");
+        qputenv("XDG_DATA_HOME", data.path().toUtf8());
+        const auto restore = qScopeGuard([&] {
+            if (previous.isNull()) qunsetenv("XDG_DATA_HOME");
+            else qputenv("XDG_DATA_HOME", previous);
+        });
+
+        const auto path = QStringLiteral("/usr/bin/true");
+        auto open = [&](dasm::MainWindow &window) {
+            QSignalSpy opened(&window.session(), &SessionObject::opened);
+            window.openFile(path);
+            return opened.wait(10000);
+        };
+        quint64 address;
+        {
+            dasm::MainWindow first;
+            QVERIFY(open(first));
+            address = first.session().offsetToAddress(0);
+            first.session().queueRename(address, QStringLiteral("saved_name"));
+            first.session().queueComment(address, QStringLiteral("saved comment"));
+            first.session().queueUndo(false);
+            first.session().queueUndo(true);
+            // Closing the window drains accepted edits before dropping the project.
+        }
+        dasm::MainWindow reopened;
+        QVERIFY(open(reopened));
+        QCOMPARE(reopened.session().nameAt(address), QStringLiteral("saved_name"));
+        auto rows = reopened.session().listingFrom(address, 1);
+        QVERIFY(!rows.empty());
+        QCOMPARE(dasm::qstr(rows[0].comment), QStringLiteral("saved comment"));
+        QVERIFY(reopened.session().status().can_undo);
     }
 
     void renameOnPaletteCommandWithoutFileDoesNothing() {

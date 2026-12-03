@@ -8,7 +8,7 @@
 
 ## Решение
 
-Один cargo workspace (`resolver = "3"`, edition 2024, `rust-version = 1.88`, лицензия Apache-2.0), крейты в `crates/`:
+Один cargo workspace (`resolver = "3"`, edition 2024, `rust-version = 1.89`, лицензия Apache-2.0), крейты в `crates/`:
 
 | Крейт | Назначение | Зависит от (dasm) | Ключевые внешние | Владелец |
 |---|---|---|---|---|
@@ -37,7 +37,7 @@ dasm-qt  ─► core, elf, x86, analysis, db     (+ C++ ui/ через CMake)
 2. **Ошибки внешних библиотек не протекают** в публичный API: gimli/rusqlite-ошибки оборачиваются в `dasm_core::{LoadError, Error::Store}` со строкой.
 3. **Версии сторонних крейтов** — только в `[workspace.dependencies]` корневого `Cargo.toml`; члены пишут `foo = { workspace = true }`. Добавление новой зависимости — через Architect (и `deny.toml` у Security).
 4. **Линты** общие (`[workspace.lints]`): `unsafe_code = "deny"` (мост в `dasm-qt` снимает его локально с `// SAFETY:`), `clippy::unwrap_used`/`panic = "deny"`, `indexing_slicing = "warn"`, `missing_docs = "warn"`. В тестах unwrap/panic/индексация разрешены (`clippy.toml`). CI запускает clippy с `-D warnings`, т.е. все `warn` фактически обязательны.
-5. **Тулчейн**: без `rust-toolchain.toml` — используем системный stable (Arch: 1.99.1), MSRV зафиксирован как 1.88 (минимум для let-chains в edition 2024). Если понадобится nightly-фича — отдельный ADR.
+5. **Тулчейн**: без `rust-toolchain.toml` — используем системный stable (Arch: 1.99.1), MSRV зафиксирован как 1.89 (требование закреплённой версии rusqlite). Если понадобится nightly-фича — отдельный ADR.
 6. **`default-members` без `dasm-qt`** (решение заказчика). `cargo build/test/clippy` *без* `--workspace` собирают все крейты, кроме моста, и не требуют Qt — так работают Backend, QA и Security. Полный прогон (`--workspace`, с Qt) — отдельная CI-джоба `full` и обязателен перед слиянием изменений, затрагивающих `dasm-core` или `dasm-qt`.
 6a. **QA-крейт `tests/` — член корневого workspace, но не `default-members`** (запрос QA, 2026-11). Причины: один `Cargo.lock` (отдельный лок резолвит заново и дрейфует), версии и features через `workspace = true` (у `serde` уже разошлись features), общие lints и попадание в гейт `--workspace`. Вне `default-members`, потому что оракульные golden-тесты идут ~1 мин: обычный `cargo test` их не запускает, `cargo test --workspace` и `-p dasm-tests` — запускают. Строка `"tests"` в `members` добавляется в том же коммите, где из `tests/Cargo.toml` убран собственный `[workspace]` (до этого cargo не может загрузить член без манифеста, а вложенный `[workspace]` даёт ошибку двух корней).
 6b. **Тестовый код и lints.** `clippy.toml` (`allow-unwrap-in-tests` и т.п.) снимает `unwrap_used`/`expect_used`/`panic`/`indexing_slicing` только внутри `#[test]`-функций и `#[cfg(test)]`-модулей. Вспомогательные функции интеграционных тестов (`crates/*/tests/*.rs`, `tests/**`, `benches/**`) под это не попадают. Норма: в корне каждого такого target'а (`tests/foo.rs`, `benches/bar.rs`, `tests/src/lib.rs`) первой строкой

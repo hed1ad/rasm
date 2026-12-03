@@ -29,9 +29,15 @@ if(NOT qtadvanceddocking-qt6_FOUND)
     FetchContent_MakeAvailable(ads)
 endif()
 
+option(DASM_TEST_HOOKS "Build GUI diagnostics and Qt tests" OFF)
+if(DASM_TEST_HOOKS)
+    set(DASM_RUST_FEATURES FEATURES test_hooks)
+endif()
+
 cxx_qt_import_crate(
     MANIFEST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/../crates/dasm-qt/Cargo.toml
     CRATES dasm-qt
+    ${DASM_RUST_FEATURES}
     QT_MODULES Qt::Core Qt::Gui)
 
 # The package is called `dasm-qt` (hyphen) but cxx-qt-cmake derives names
@@ -60,19 +66,22 @@ target_link_libraries(dasm-ui PUBLIC dasm_qt Qt6::Widgets ads::qtadvanceddocking
 add_executable(dasm-gui main.cpp)
 target_link_libraries(dasm-gui PRIVATE dasm-ui)
 
-enable_testing()
-add_executable(dasm-smoke tests/smoke.cpp)
-target_link_libraries(dasm-smoke PRIVATE dasm-ui Qt6::Test)
-add_test(NAME smoke COMMAND dasm-smoke ${CMAKE_BINARY_DIR}/dasm-gui-screenshot.png)
+if(DASM_TEST_HOOKS)
+    target_compile_definitions(dasm-ui PUBLIC DASM_TEST_HOOKS)
+    enable_testing()
+    add_executable(dasm-smoke tests/smoke.cpp)
+    target_link_libraries(dasm-smoke PRIVATE dasm-ui Qt6::Test)
+    add_test(NAME smoke COMMAND dasm-smoke ${CMAKE_BINARY_DIR}/dasm-gui-screenshot.png)
 
-# QtTest suites, one executable each (run with QT_QPA_PLATFORM=offscreen).
-set(DASM_TESTS models palette nav listing editing bridge)
-foreach(t IN LISTS DASM_TESTS)
-    add_executable(test-${t} tests/test_${t}.cpp)
-    target_include_directories(test-${t} PRIVATE tests)
-    target_link_libraries(test-${t} PRIVATE dasm-ui Qt6::Test)
-    add_test(NAME ${t} COMMAND test-${t})
-endforeach()
-set_tests_properties(smoke ${DASM_TESTS} PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-    TIMEOUT 120)
+    # QtTest suites, one executable each (run with QT_QPA_PLATFORM=offscreen).
+    set(DASM_TESTS models palette nav listing editing bridge)
+    foreach(t IN LISTS DASM_TESTS)
+        add_executable(test-${t} tests/test_${t}.cpp)
+        target_include_directories(test-${t} PRIVATE tests)
+        target_link_libraries(test-${t} PRIVATE dasm-ui Qt6::Test)
+        add_test(NAME ${t} COMMAND test-${t})
+    endforeach()
+    set_tests_properties(smoke ${DASM_TESTS} PROPERTIES
+        ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+        TIMEOUT 120)
+endif()

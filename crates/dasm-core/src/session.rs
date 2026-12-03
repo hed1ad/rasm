@@ -184,6 +184,18 @@ impl Session {
             let Some(event) = event else {
                 return Ok(false);
             };
+            if let crate::journal::JournalEvent::StateChanged { seq, inverse, .. } = &event
+                && next.has_active_after(*seq)
+                && inverse
+                    .changes()
+                    .iter()
+                    .any(|change| change.kind == crate::ChangeKind::Bytes)
+            {
+                // Out-of-order undo/redo can change the size of intermediate
+                // overlays even if the current overlay is within its limit.
+                let base = self.snapshot().image().memory.clone();
+                Journal::replay(UserState::new(base), next.entries().cloned().collect())?;
+            }
             inner.store.record(std::slice::from_ref(&event))?;
             inner.journal = next;
             self.hub.publish_user(

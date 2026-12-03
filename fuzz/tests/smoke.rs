@@ -387,11 +387,8 @@ fn deep_and_large_json_does_not_crash() {
     dasm_fuzz::journal_replay::run(format!(r#"[{{"seq":1,"op":{ok},"inverse":{ok},"meta":{{"author":"a","timestamp_ms":0,"source":{{"kind":"ui"}}}},"scope":null,"state":"active"}}]"#).as_bytes());
 }
 
-/// SEC-CORE-06 (open): an empty region between two mapped regions makes the
-/// linear listing stop before the second one, hiding its contents from the
-/// analyst. Correct behaviour asserted; ignored until the fix lands.
+/// A zero-length region must not hide a later mapped region from the listing.
 #[test]
-#[ignore = "SEC-CORE-06: open finding, owner Architect"]
 fn sec_core_06_listing_skips_empty_region() {
     use dasm_core::{Program, Snapshot};
     let region = |start: u64, len: u64| {

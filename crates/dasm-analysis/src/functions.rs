@@ -57,6 +57,7 @@ pub(crate) fn analyse_function(
         delta,
         calls: d.calls,
         deps: d.deps,
+        descent_steps: d.steps,
     })
 }
 
@@ -112,6 +113,8 @@ impl Stage for FunctionsPass {
                     ctx.cancel.check()?;
                     let one =
                         analyse_function(ctx.snapshot, e, TailSet::Seeds, &self.sizes, ctx.cancel)?;
+                    out.descent_steps += one.descent_steps;
+                    crate::scheduler::check_descent_budget(out.descent_steps)?;
                     out.delta
                         .upsert_functions
                         .extend(one.delta.upsert_functions);

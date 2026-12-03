@@ -62,7 +62,9 @@ public:
     QListWidget *historyList() { return historyList_; }
 
     void openFile(const QString &path);
+#ifdef DASM_TEST_HOOKS
     void openMock();
+#endif
     // Records the current place in history, then goes to `addr`.
     void navigate(quint64 addr);
     // Re-reads the tables now instead of after the throttle delay.

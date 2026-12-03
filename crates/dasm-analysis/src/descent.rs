@@ -26,8 +26,6 @@ use crate::common::{fetch, got_import_noreturn, in_user_data, noreturn_at};
 const MAX_FUNCTION_INSNS: usize = 1_000_000;
 /// Cancellation is checked every this many instructions.
 const CANCEL_STRIDE: usize = 256;
-/// Upper bound on gap-filling rounds per function.
-const MAX_GAP_ROUNDS: usize = 4096;
 
 /// Which functions end a jump chain as tail-call targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +47,7 @@ pub(crate) struct Descent {
     /// Callees whose "returns" status the result depends on, with the
     /// status that was observed.
     pub(crate) deps: Vec<(Address, bool)>,
+    pub(crate) steps: usize,
 }
 
 /// True if a call/jump to `t` can be a function: executable, decodable,
@@ -93,18 +92,24 @@ pub(crate) fn descend(
     let mut calls: BTreeSet<Address> = BTreeSet::new();
     let mut deps: BTreeMap<Address, bool> = BTreeMap::new();
     let mut returns = false;
+    let mut reachable_returns = None;
+    let mut blocked_calls = BTreeSet::new();
     let mut steps = 0usize;
     // Roots started at uncovered gaps inside the function's declared range.
     let mut gap_roots: BTreeSet<Address> = BTreeSet::new();
     let range_end = extent.and_then(|n| entry.checked_add(n));
-    let mut rounds = 0usize;
-
-    'rounds: loop {
+    let mut boundaries = BTreeSet::new();
+    loop {
         while let Some(mut pc) = work.pop() {
             prev = None;
             loop {
                 if insns.contains_key(&pc) {
                     break;
+                }
+                if steps >= MAX_FUNCTION_INSNS {
+                    return Err(Error::InvalidOperation(format!(
+                        "function at {entry} exceeded its instruction budget"
+                    )));
                 }
                 steps += 1;
                 if steps % CANCEL_STRIDE == 0 {
@@ -122,7 +127,7 @@ pub(crate) fn descend(
                     }
                     break;
                 }
-                if steps > MAX_FUNCTION_INSNS || in_user_data(snap, pc) {
+                if in_user_data(snap, pc) {
                     break;
                 }
                 let Some(d) = fetch(snap, pc) else {
@@ -130,6 +135,11 @@ pub(crate) fn descend(
                 };
                 insns.insert(pc, d);
                 let next = d.next_address();
+                if let Some(boundary) =
+                    next.filter(|&a| pc >= entry && range_end.is_some_and(|end| a < end))
+                {
+                    boundaries.insert(boundary);
+                }
                 let mut blocked = false;
                 match d.flow {
                     Flow::Call {
@@ -187,6 +197,7 @@ pub(crate) fn descend(
                     _ => {}
                 }
                 if blocked {
+                    blocked_calls.insert(pc);
                     break;
                 }
                 let Some(next) = next else {
@@ -208,32 +219,19 @@ pub(crate) fn descend(
         // cold paths after a noreturn call) is part of the function. Decoding
         // resumes only where an already decoded instruction ends, so the
         // instruction boundaries stay in sync.
-        rounds += 1;
-        let Some(end) = range_end else {
-            break 'rounds;
-        };
-        if rounds > MAX_GAP_ROUNDS {
-            break 'rounds;
-        }
-        let mut cursor = entry;
-        let mut roots: Vec<Address> = Vec::new();
-        for (a, d) in insns.range(entry..end) {
-            if *a > cursor && !insns.contains_key(&cursor) && cursor_is_boundary(&insns, cursor) {
-                roots.push(cursor);
-            }
-            cursor = d.next_address().unwrap_or(end).max(cursor);
-        }
-        if cursor < end && cursor_is_boundary(&insns, cursor) {
-            roots.push(cursor);
-        }
-        roots.retain(|r| {
-            !insns.contains_key(r)
-                && !is_tail(*r)
-                && !in_user_data(snap, *r)
-                && fetch(snap, *r).is_some()
-        });
+        reachable_returns.get_or_insert(returns);
+        let roots: Vec<_> = std::mem::take(&mut boundaries)
+            .into_iter()
+            .filter(|r| {
+                !insns.contains_key(r)
+                    && cursor_is_boundary(&insns, *r)
+                    && !is_tail(*r)
+                    && !in_user_data(snap, *r)
+                    && fetch(snap, *r).is_some()
+            })
+            .collect();
         if roots.is_empty() {
-            break 'rounds;
+            break;
         }
         for r in roots {
             gap_roots.insert(r);
@@ -243,7 +241,14 @@ pub(crate) fn descend(
     }
     let _ = prev;
 
-    let blocks = build_blocks(&insns, &leaders, &tails, &fall_out, &gap_roots);
+    let blocks = build_blocks(
+        &insns,
+        &leaders,
+        &tails,
+        &fall_out,
+        &gap_roots,
+        &blocked_calls,
+    );
     let thunk = insns.len() == 1 && insns.values().all(|d| matches!(d.flow, Flow::Jump { .. }));
     let plt = matches!(source, FunctionSource::Hint(FunctionHintSource::Plt))
         || program
@@ -253,7 +258,7 @@ pub(crate) fn descend(
         entry,
         blocks,
         flags: FunctionFlags {
-            noreturn: !returns,
+            noreturn: !reachable_returns.unwrap_or(returns),
             thunk,
             plt,
             library: false,
@@ -264,6 +269,7 @@ pub(crate) fn descend(
         function,
         calls: calls.into_iter().collect(),
         deps: deps.into_iter().collect(),
+        steps,
     })
 }
 
@@ -274,6 +280,7 @@ fn build_blocks(
     tails: &BTreeSet<Address>,
     fall_out: &BTreeMap<Address, Address>,
     gap_roots: &BTreeSet<Address>,
+    blocked_calls: &BTreeSet<Address>,
 ) -> Vec<BasicBlock> {
     let mut blocks = Vec::new();
     let mut cur: Vec<DecodedInsn> = Vec::new();
@@ -327,7 +334,7 @@ fn build_blocks(
             flush(&mut cur, &mut blocks, next);
         }
         cur.push(*d);
-        if d.flow.ends_block() {
+        if d.flow.ends_block() || blocked_calls.contains(addr) {
             flush(&mut cur, &mut blocks, None);
         }
     }

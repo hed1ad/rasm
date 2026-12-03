@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use dasm_core::ops::FunctionOverride;
+use dasm_core::ops::{Definition, FunctionOverride};
 use dasm_core::pass::passes;
 use dasm_core::{
     Address, AnalysisDelta, AnalysisPass, ChangeKind, Error, FunctionSource, Granularity,
@@ -33,7 +33,11 @@ impl AnalysisPass for EntryPointsPass {
         Granularity::Program
     }
     fn invalidated_by(&self) -> &[ChangeKind] {
-        &[ChangeKind::Function]
+        &[
+            ChangeKind::Function,
+            ChangeKind::Bytes,
+            ChangeKind::Definition,
+        ]
     }
     fn run(
         &self,
@@ -90,6 +94,16 @@ impl Stage for EntryPointsPass {
                     .or_insert(FunctionSource::Hint(h.source));
             }
         }
+        for (address, definition) in user.definitions() {
+            if matches!(definition, Definition::Code)
+                && snap
+                    .memory()
+                    .region_at(address)
+                    .is_some_and(|region| region.perms().execute)
+            {
+                seeds.entry(address).or_insert(FunctionSource::UserCode);
+            }
+        }
         let mut forbidden: BTreeSet<Address> = BTreeSet::new();
         for (a, o) in user.function_overrides() {
             match o {
@@ -121,9 +135,12 @@ impl Stage for EntryPointsPass {
             if i % 1024 == 0 {
                 ctx.cancel.check()?;
             }
-            let justified = matches!(f.source, FunctionSource::Hint(_) | FunctionSource::User)
-                .then(|| seeds.contains_key(&f.entry))
-                .unwrap_or(true);
+            let justified = matches!(
+                f.source,
+                FunctionSource::Hint(_) | FunctionSource::User | FunctionSource::UserCode
+            )
+            .then(|| seeds.contains_key(&f.entry))
+            .unwrap_or(true);
             if forbidden.contains(&f.entry) || !justified {
                 delta.remove_functions.push(f.entry);
             }

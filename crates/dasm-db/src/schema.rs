@@ -63,7 +63,7 @@ pub(crate) const MAX_FIELD_BYTES: i64 = 64 << 20;
 
 /// Largest operation text (op + inverse + meta) loaded from a journal in
 /// total, 256 MiB.
-pub(crate) const MAX_JOURNAL_BYTES: i64 = 256 << 20;
+pub(crate) const MAX_JOURNAL_BYTES: i64 = dasm_core::MAX_JOURNAL_BYTES as i64;
 
 /// `SQLITE_LIMIT_LENGTH`: no string, blob or row beyond 10^9 bytes (also
 /// SQLite's own compile-time ceiling).

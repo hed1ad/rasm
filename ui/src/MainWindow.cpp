@@ -122,7 +122,6 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), session_(), comma
     connect(&session_, &SessionObject::snapshotChanged, this,
             [this](quint64 g) { onSnapshot(g); });
     connect(&session_, &SessionObject::errorOccurred, this, [this](const QString &m) { say(m); });
-    connect(listing_, &ListingView::message, this, [this](const QString &m) { say(m); });
     connect(listing_, &ListingView::jumpRequested, this, [this](quint64 a) { navigate(a); });
     connect(listing_, &ListingView::cursorMoved, this, [this](quint64 a) {
         cursorLabel_->setText(QStringLiteral("0x%1  %2").arg(a, 0, 16).arg(session_.nameAt(a)));
@@ -199,14 +198,12 @@ void MainWindow::buildCommands() {
     c.add("app.quit", tr("Quit"), QKeySequence::Quit, this, [] { qApp->quit(); });
 
     auto *undo = c.add("edit.undo", tr("Undo"), QKeySequence::Undo, this, [this] {
-        const QString e = session_.undo();
-        if (!e.isEmpty()) say(e);
+        session_.queueUndo(false);
     });
     undo->setEnabled(false);
     auto *redo = c.add("edit.redo", tr("Redo"), QKeySequence(QStringLiteral("Ctrl+Shift+Z")), this,
                        [this] {
-                           const QString e = session_.redo();
-                           if (!e.isEmpty()) say(e);
+                           session_.queueUndo(true);
                        });
     redo->setEnabled(false);
     c.add("edit.rename", tr("Rename"), QKeySequence(Qt::Key_N), listing_, [this] { listing_->beginRename(); },
@@ -237,7 +234,9 @@ void MainWindow::buildCommands() {
     });
     c.add("nav.goto", tr("Go to address..."), QKeySequence(Qt::Key_G), listing_,
           [this] { palette_->openWith(QStringLiteral("0x")); }, Qt::WidgetShortcut);
-    c.add("nav.follow", tr("Follow operand"), QKeySequence(), listing_, [this] { listing_->followCursor(); });
+    auto *follow = c.add("nav.follow", tr("Follow operand"), QKeySequence(Qt::Key_Return),
+                         listing_, [this] { listing_->followCursor(); }, Qt::WidgetShortcut);
+    follow->setShortcuts({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
 
     c.add("view.listing", tr("Show listing"), QKeySequence(QStringLiteral("Ctrl+1")), this, [this] {
         showDock(listingDock_);
@@ -308,10 +307,12 @@ void MainWindow::openFile(const QString &path) {
     session_.openPath(path);
 }
 
+#ifdef DASM_TEST_HOOKS
 void MainWindow::openMock() {
     pendingName_ = QStringLiteral("synthetic");
     session_.openMock();
 }
+#endif
 
 void MainWindow::navigate(quint64 addr) {
     if (listing_->hasCursor()) nav_.updateCurrent(listing_->cursor());
@@ -323,6 +324,7 @@ void MainWindow::navigate(quint64 addr) {
 }
 
 void MainWindow::onOpened() {
+    statusBar()->clearMessage();
     nav_ = NavHistory();
     fileName_ = pendingName_;
     importsModel_->reload(session_.imports()); // immutable: loaded once per open

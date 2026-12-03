@@ -40,7 +40,7 @@ Changes to the public `dasm-core` API go through the Architect and an ADR.
 ```bash
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cmake -S ui -B build -G Ninja && cmake --build build && QT_QPA_PLATFORM=offscreen ctest --test-dir build
+cmake -S ui -B build/tests -G Ninja -DDASM_TEST_HOOKS=ON && cmake --build build/tests && QT_QPA_PLATFORM=offscreen ctest --test-dir build/tests
 scripts/fixtures/build.sh
 DASM_BIN=target/release/dasm DASM_STRICT=1 cargo test -p dasm-tests --test golden
 ```

@@ -8,8 +8,10 @@ use dasm_core::Session;
 #[derive(Debug, Clone)]
 pub(crate) enum Source {
     /// The synthetic program of `dasm_core::testing` (`--mock`).
+    #[cfg(feature = "test_hooks")]
     Mock,
     /// The synthetic program after a delay (tests of overlapping opens).
+    #[cfg(feature = "test_hooks")]
     MockDelayed(u64),
     /// A file on disk.
     Path(String),
@@ -20,9 +22,11 @@ pub(crate) enum Source {
 /// The returned message is shown in the status bar, never in a dialog.
 pub(crate) fn build_session(source: &Source) -> Result<Arc<Session>, String> {
     match source {
+        #[cfg(feature = "test_hooks")]
         Source::Mock => dasm_core::testing::mock_session()
             .map(Arc::new)
             .map_err(|e| e.to_string()),
+        #[cfg(feature = "test_hooks")]
         Source::MockDelayed(ms) => {
             std::thread::sleep(std::time::Duration::from_millis(*ms));
             build_session(&Source::Mock)
@@ -55,7 +59,11 @@ fn open_path(path: &str) -> Result<Session, dasm_core::Error> {
         dasm_db::SqliteStore::create(&project)?
     };
     let source = StoredSource::embedded(name, bytes, options);
-    let driver = dasm_analysis::Scheduler::new(dasm_analysis::Config::default())?;
+    let mut analysis = dasm_analysis::Config::default();
+    // Leave CPU time for the event loop and listing renderer while opening
+    // large programs. The headless CLI keeps its own scheduler defaults.
+    analysis.threads = analysis.threads.min(4);
+    let driver = dasm_analysis::Scheduler::new(analysis)?;
     Session::open(
         program,
         source,
