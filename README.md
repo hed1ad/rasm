@@ -16,7 +16,7 @@ A Linux-first reverse-engineering tool (binaries: `dasm`, `dasm-gui`): a native 
 
 - x86-64 only. No decompiler, graph view, hex view or plugins yet.
 - C++ and Rust names are not demangled.
-- `switch` jump tables are not resolved directly; code in functions without a known size may be missed.
+- Analysis resolves bounded x86-64 `switch` tables with absolute addresses or signed offsets relative to the table. Other dispatch patterns remain indirect.
 - Byte edits and function or code/data changes trigger a fresh background analysis. Large inputs can reach analysis limits.
 - The interface is functional but unpolished; a redesign is planned.
 

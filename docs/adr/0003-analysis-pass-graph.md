@@ -29,6 +29,8 @@ pub trait AnalysisPass: Send + Sync {
 
 Стандартные проходы этапа 1 (`dasm_core::pass::passes`): `entry_points` → `functions` (рекурсивный спуск + CFG, per-function) → `linear_sweep` (неразмеченный код, `Arch::is_prologue`) → `noreturn` (пропагация, tail calls) → `xrefs` (per-function) ; `strings` (program, независим).
 
+При обходе косвенного перехода `Arch::jump_table_targets` может вернуть конечный набор адресов для короткой последовательности инструкций. x86-64 использует явную проверку верхней границы индекса и таблицу в доступной только для чтения области. Подтверждённые цели входят в CFG как рёбра `Switch` и публикуются как ссылки перехода.
+
 ### Планировщик (`dasm_core::AnalysisDriver`, реализация в `dasm-analysis`)
 
 ```rust

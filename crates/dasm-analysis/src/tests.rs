@@ -450,6 +450,99 @@ mod x86 {
     }
 
     #[test]
+    fn guarded_jump_tables_extend_unsized_function_cfg_and_xrefs() {
+        for relative in [false, true] {
+            for malformed in [false, true] {
+                let mut code = vec![0xcc; 0x40];
+                // cmp edi, 1; ja 0x1030
+                code[..5].copy_from_slice(&[0x83, 0xff, 1, 0x77, 0x2b]);
+                let dispatch: &[u8] = if relative {
+                    // lea rdx,[rip+0xff4]; mov edi,edi; movsxd rax,[rdx+rdi*4]; add rax,rdx; jmp rax
+                    &[
+                        0x48, 0x8d, 0x15, 0xf4, 0x0f, 0, 0, 0x89, 0xff, 0x48, 0x63, 0x04, 0xba,
+                        0x48, 0x01, 0xd0, 0xff, 0xe0,
+                    ]
+                } else {
+                    // mov edi,edi; jmp [rdi*8+0x2000]
+                    &[0x89, 0xff, 0xff, 0x24, 0xfd, 0, 0x20, 0, 0]
+                };
+                code[5..5 + dispatch.len()].copy_from_slice(dispatch);
+                code[0x20] = 0xc3;
+                code[0x28] = 0xc3;
+                code[0x30] = 0xc3;
+                let second = if malformed { 0x3000 } else { 0x1028 };
+                let table: Vec<_> = [0x1020u64, second]
+                    .into_iter()
+                    .flat_map(|address| {
+                        if relative {
+                            (address as i32 - 0x2000).to_le_bytes().to_vec()
+                        } else {
+                            address.to_le_bytes().to_vec()
+                        }
+                    })
+                    .collect();
+                let region = |address, bytes: Vec<u8>, perms| {
+                    MemoryRegion::new(
+                        AddressRange::from_len(Address(address), bytes.len() as u64).unwrap(),
+                        SharedBytes::from(bytes),
+                        perms,
+                    )
+                    .unwrap()
+                };
+                let entry = Address(0x1000);
+                let image = LoadedImage {
+                    memory: MemoryMap::new(vec![
+                        region(0x1000, code, Permissions::RX),
+                        region(0x2000, table, Permissions::R),
+                    ])
+                    .unwrap(),
+                    function_hints: vec![FunctionHint {
+                        address: entry,
+                        size: None,
+                        source: FunctionHintSource::Symbol,
+                    }],
+                    ..Default::default()
+                };
+                let program = dasm_core::Program::new(image, Arc::new(X86_64));
+                let hub = SnapshotHub::new(Snapshot::initial(Arc::new(program)));
+                let scheduler = run(&hub, 2);
+                assert_eq!(scheduler.error_count(), 0);
+                let snap = hub.load();
+                let function = snap.analysis().function_at(entry).unwrap();
+                let targets: Vec<_> = function
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.successors)
+                    .filter(|edge| edge.kind == EdgeKind::Switch)
+                    .map(|edge| edge.target)
+                    .collect();
+                if malformed {
+                    assert!(targets.is_empty());
+                } else {
+                    let targets_expected = [Address(0x1020), Address(0x1028)];
+                    assert_eq!(targets, targets_expected.map(Target::Direct));
+                    for target in targets_expected {
+                        assert_eq!(
+                            snap.analysis().function_containing(target).unwrap().entry,
+                            entry
+                        );
+                        let jump = if relative {
+                            Address(0x1015)
+                        } else {
+                            Address(0x1007)
+                        };
+                        assert!(
+                            snap.analysis()
+                                .xrefs_to(target)
+                                .any(|xref| xref.from == jump && xref.kind == XrefKind::Jump)
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn x86_program_analysis() {
         let hub = hub();
         let s = run(&hub, 3);

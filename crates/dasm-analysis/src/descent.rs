@@ -85,6 +85,7 @@ pub(crate) fn descend(
     let mut insns: BTreeMap<Address, DecodedInsn> = BTreeMap::new();
     let mut leaders: BTreeSet<Address> = BTreeSet::from([entry]);
     let mut tails: BTreeSet<Address> = BTreeSet::new();
+    let mut switches = BTreeMap::new();
     // Instruction that falls straight into another function's entry.
     let mut fall_out: BTreeMap<Address, Address> = BTreeMap::new();
     let mut prev: Option<Address> = None;
@@ -181,9 +182,44 @@ pub(crate) fn descend(
                     Flow::Jump {
                         target: Target::Indirect,
                     } => {
-                        // A PLT-style stub returns unless the import is noreturn;
-                        // an unresolved indirect jump is assumed to return.
-                        returns |= got_import_noreturn(program, &d) != Some(true);
+                        let mut window = Vec::with_capacity(7);
+                        let mut next = d.next_address();
+                        for (&address, insn) in insns.range(..=pc).rev().take(7) {
+                            if insn.next_address() != next {
+                                break;
+                            }
+                            window.push(address);
+                            next = Some(address);
+                        }
+                        window.reverse();
+                        let targets = [3, 4, 6, 7].into_iter().find_map(|count| {
+                            let suffix = window.get(window.len().checked_sub(count)?..)?;
+                            // Skip known entries into the middle of the guard or dispatch.
+                            if suffix
+                                .iter()
+                                .enumerate()
+                                .any(|(i, a)| i != 0 && i != 2 && leaders.contains(a))
+                            {
+                                return None;
+                            }
+                            let targets = snap.arch().jump_table_targets(snap.memory(), suffix);
+                            (!targets.is_empty()
+                                && targets.iter().all(|t| {
+                                    *t != pc
+                                        && !is_tail(*t)
+                                        && !in_user_data(snap, *t)
+                                        && range_end.is_none_or(|end| entry <= *t && *t < end)
+                                }))
+                            .then_some(targets)
+                        });
+                        if let Some(targets) = targets {
+                            leaders.extend(targets.iter().copied());
+                            work.extend(targets.iter().copied());
+                            switches.insert(pc, targets);
+                        } else {
+                            // A PLT stub returns unless its import is noreturn.
+                            returns |= got_import_noreturn(program, &d) != Some(true);
+                        }
                     }
                     Flow::ConditionalJump {
                         target: Target::Direct(t),
@@ -248,6 +284,7 @@ pub(crate) fn descend(
         &fall_out,
         &gap_roots,
         &blocked_calls,
+        &switches,
     );
     let thunk = insns.len() == 1 && insns.values().all(|d| matches!(d.flow, Flow::Jump { .. }));
     let plt = matches!(source, FunctionSource::Hint(FunctionHintSource::Plt))
@@ -281,6 +318,7 @@ fn build_blocks(
     fall_out: &BTreeMap<Address, Address>,
     gap_roots: &BTreeSet<Address>,
     blocked_calls: &BTreeSet<Address>,
+    switches: &BTreeMap<Address, Vec<Address>>,
 ) -> Vec<BasicBlock> {
     let mut blocks = Vec::new();
     let mut cur: Vec<DecodedInsn> = Vec::new();
@@ -291,6 +329,20 @@ fn build_blocks(
             };
             let mut succ = Vec::new();
             match last.flow {
+                Flow::Jump {
+                    target: Target::Indirect,
+                } if switches.contains_key(&last.address) => {
+                    succ.extend(
+                        switches
+                            .get(&last.address)
+                            .into_iter()
+                            .flatten()
+                            .map(|&target| Edge {
+                                target: Target::Direct(target),
+                                kind: EdgeKind::Switch,
+                            }),
+                    );
+                }
                 Flow::Jump { target } => succ.push(Edge {
                     target,
                     kind: if tails.contains(&last.address) {

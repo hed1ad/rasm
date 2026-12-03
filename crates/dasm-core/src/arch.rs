@@ -36,6 +36,12 @@ pub trait Arch: Send + Sync + fmt::Debug {
         symbols: &dyn SymbolLookup,
     ) -> Result<RenderedInsn, DecodeError>;
 
+    /// Resolves targets of a bounded jump table from a contiguous instruction window.
+    /// The indirect jump is the last instruction. An empty result means unresolved.
+    fn jump_table_targets(&self, _memory: &crate::MemoryMap, _window: &[Address]) -> Vec<Address> {
+        Vec::new()
+    }
+
     /// True if `bytes` start with a typical function prologue. Used by the
     /// linear sweep over unexplored code. Default: never.
     fn is_prologue(&self, bytes: &[u8]) -> bool {
