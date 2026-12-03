@@ -19,7 +19,7 @@ namespace {
 constexpr int kScale = 1'000'000; // scrollbar resolution
 constexpr int kWheelRowsPerStep = 3;
 constexpr int kLabelChars = 22;
-constexpr int kBytesChars = 31;
+constexpr int kBytesChars = 24;
 constexpr int kMnemonicChars = 8;
 } // namespace
 
@@ -137,8 +137,9 @@ int ListingView::rowIndexOf(quint64 addr) const {
 
 void ListingView::reload() {
     const StatusDto st = s_->status();
-    addrWidth_ = std::max<int>(8, st.addr_width);
     total_ = s_->mappedSize();
+    const quint64 last = total_ == 0 ? 0 : s_->offsetToAddress(total_ - 1);
+    addrWidth_ = std::max(6, static_cast<int>(QString::number(last, 16).size()));
     rowsValid_ = false;
     hasCursor_ = false; // a new session: nothing of the old one carries over
     top_ = 0;
