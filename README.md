@@ -2,7 +2,7 @@
 
 A Linux-first reverse-engineering tool (binaries: `dasm`, `dasm-gui`): a native disassembler with a headless core, written in Rust with a Qt 6 interface.
 
-> **Status: early preview (0.1).** It analyses x86-64 ELF binaries and opens them in a desktop UI, but it is not hardened yet. **Do not open untrusted or malicious files with this version.**
+> **Status: preview (0.2).** It analyses x86-64 ELF binaries and opens them in a desktop UI, but it is not hardened yet. **Do not open untrusted or malicious files with this version.**
 
 ## What works
 

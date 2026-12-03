@@ -82,19 +82,20 @@ dependencies = [
 
 [[package]]
 name = "dasm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "imbl",
  "libc",
  "serde",
+ "serde_json",
  "sha2",
  "thiserror",
 ]
 
 [[package]]
 name = "dasm-elf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dasm-core",
  "gimli",
@@ -114,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "dasm-x86"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dasm-core",
  "iced-x86",
