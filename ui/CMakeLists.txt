@@ -17,18 +17,6 @@ FetchContent_Declare(CxxQt
     GIT_TAG 0.10.0)
 FetchContent_MakeAvailable(CxxQt)
 
-# Qt Advanced Docking System: system package first, else a pinned tag.
-find_package(qtadvanceddocking-qt6 CONFIG QUIET)
-if(NOT qtadvanceddocking-qt6_FOUND)
-    set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    set(BUILD_STATIC ON CACHE BOOL "" FORCE)
-    FetchContent_Declare(ads
-        GIT_REPOSITORY https://github.com/githubuser0xFFFF/Qt-Advanced-Docking-System.git
-        GIT_TAG v5.1.1
-        GIT_SHALLOW TRUE)
-    FetchContent_MakeAvailable(ads)
-endif()
-
 option(DASM_TEST_HOOKS "Build GUI diagnostics and Qt tests" OFF)
 if(DASM_TEST_HOOKS)
     set(DASM_RUST_FEATURES FEATURES test_hooks)
@@ -61,7 +49,7 @@ add_library(dasm-ui STATIC
     src/Palette.cpp)
 add_dependencies(dasm-ui cargo-build_dasm_qt dasm_qt_initializers_alias)
 target_include_directories(dasm-ui PUBLIC src ${CMAKE_BINARY_DIR}/cxxqt/crates/dasm-qt/include)
-target_link_libraries(dasm-ui PUBLIC dasm_qt Qt6::Widgets ads::qtadvanceddocking-qt6)
+target_link_libraries(dasm-ui PUBLIC dasm_qt Qt6::Widgets)
 
 add_executable(dasm-gui main.cpp)
 target_link_libraries(dasm-gui PRIVATE dasm-ui)

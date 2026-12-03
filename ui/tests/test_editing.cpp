@@ -202,6 +202,24 @@ private slots:
         QVERIFY(!lv_->editing());
     }
 
+    void workspaceShowsOneExplorerAndStartsWithHistoryHidden() {
+        QVERIFY(win_->functionsPanel()->isVisible());
+        QVERIFY(!win_->stringsPanel()->isVisible());
+        QVERIFY(!win_->importsPanel()->isVisible());
+        QVERIFY(!win_->historyList()->isVisible());
+
+        QVERIFY(win_->commands().run(QStringLiteral("view.strings")));
+        QVERIFY(win_->stringsPanel()->isVisible());
+        QVERIFY(!win_->functionsPanel()->isVisible());
+        QVERIFY(win_->commands().run(QStringLiteral("view.imports")));
+        QVERIFY(win_->importsPanel()->isVisible());
+        QVERIFY(!win_->stringsPanel()->isVisible());
+        QVERIFY(win_->commands().run(QStringLiteral("view.history")));
+        QVERIFY(win_->historyList()->isVisible());
+        QVERIFY(win_->commands().run(QStringLiteral("view.history")));
+        QVERIFY(!win_->historyList()->isVisible());
+    }
+
     void queuedEditsSurviveRealProjectReopen() {
         QTemporaryDir data;
         QVERIFY(data.isValid());

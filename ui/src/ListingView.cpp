@@ -354,9 +354,11 @@ void ListingView::paintEvent(QPaintEvent *) {
         }
 
         p.setPen(r.kind == 0 ? th.token(Mnemonic) : th.dim);
-        p.drawText(mnemX, ty, qstr(r.mnemonic));
+        const bool labelled = r.label.size() > 0;
+        const int rowMnemonicX = labelled ? mnemX : labelX;
+        p.drawText(rowMnemonicX, ty, qstr(r.mnemonic));
 
-        int x = opsX;
+        int x = labelled ? opsX : rowMnemonicX + kMnemonicChars * cw;
         for (const TokenDto &t : r.tokens) {
             if (x > viewport()->width()) break; // nothing more is visible
             const QString text = qstr(t.text);

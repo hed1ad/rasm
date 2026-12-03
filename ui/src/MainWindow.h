@@ -11,10 +11,8 @@ class QLabel;
 class QListWidget;
 class QProgressBar;
 
-namespace ads {
-class CDockManager;
-class CDockWidget;
-} // namespace ads
+class QStackedWidget;
+class QButtonGroup;
 
 namespace dasm {
 
@@ -78,9 +76,9 @@ protected:
 
 private:
     void buildCommands();
-    void buildDocks();
+    void buildWorkspace();
     void buildMenus();
-    void showDock(ads::CDockWidget *dock);
+    void showPanel(int index);
     void onOpened();
     void onSnapshot(quint64 generation);
     void say(const QString &text);
@@ -92,12 +90,8 @@ private:
     QString fileName_;    // of the open session
     QString pendingName_; // of the latest open request
 
-    ads::CDockManager *docks_ = nullptr;
-    ads::CDockWidget *functionsDock_ = nullptr;
-    ads::CDockWidget *stringsDock_ = nullptr;
-    ads::CDockWidget *importsDock_ = nullptr;
-    ads::CDockWidget *historyDock_ = nullptr;
-    ads::CDockWidget *listingDock_ = nullptr;
+    QStackedWidget *sidebar_ = nullptr;
+    QButtonGroup *sections_ = nullptr;
 
     ListingView *listing_ = nullptr;
     QLabel *breadcrumb_ = nullptr;

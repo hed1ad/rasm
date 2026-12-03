@@ -22,7 +22,7 @@ A Linux-first reverse-engineering tool (binaries: `dasm`, `dasm-gui`): a native 
 
 ## Building
 
-You need Rust 1.89+, Qt 6.8+, CMake, Ninja and a C++ compiler. The UI build downloads Qt Advanced Docking System unless a system package is installed.
+You need Rust 1.89+, Qt 6.8+, CMake, Ninja and a C++ compiler. The UI build fetches the pinned CXX-Qt CMake helpers.
 
 ```bash
 cargo build --release -p dasm-cli
@@ -77,4 +77,4 @@ To report a vulnerability, see [`SECURITY.md`](SECURITY.md).
 
 ## License
 
-Apache-2.0, see [`LICENSE`](LICENSE). The UI links against Qt (LGPL-3.0) and Qt Advanced Docking System (LGPL-2.1).
+Apache-2.0, see [`LICENSE`](LICENSE). The UI links against Qt (LGPL-3.0).

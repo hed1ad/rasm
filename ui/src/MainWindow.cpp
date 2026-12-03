@@ -1,6 +1,12 @@
 #include "MainWindow.h"
 
 #include <QApplication>
+#include <QButtonGroup>
+#include <QStackedWidget>
+#include <QToolButton>
+#include <QTreeView>
+#include <QHeaderView>
+#include <QLineEdit>
 #include <QElapsedTimer>
 #include <QDragEnterEvent>
 #include <QFileInfo>
@@ -15,9 +21,6 @@
 #include <QVBoxLayout>
 #include <algorithm>
 
-#include "DockAreaWidget.h"
-#include "DockManager.h"
-#include "DockWidget.h"
 #include "ListPanel.h"
 #include "ListingView.h"
 #include "Palette.h"
@@ -58,7 +61,7 @@ void applyTheme() {
     qApp->setStyle(QStyleFactory::create(QStringLiteral("Fusion")));
     const Theme &t = theme();
     QPalette p;
-    p.setColor(QPalette::Window, QColor(0x2b, 0x2d, 0x31));
+    p.setColor(QPalette::Window, QColor(0x1a, 0x20, 0x28));
     p.setColor(QPalette::WindowText, t.text);
     p.setColor(QPalette::Base, t.background);
     p.setColor(QPalette::AlternateBase, t.altBackground);
@@ -79,19 +82,15 @@ void applyTheme() {
 // ------------------------------------------------------------ MainWindow
 
 MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), session_(), commands_(this) {
-    setWindowTitle(QStringLiteral("dasm"));
+    setWindowTitle(QStringLiteral("rasm"));
     resize(1400, 860);
     setAcceptDrops(true);
-
-    ads::CDockManager::setConfigFlag(ads::CDockManager::OpaqueSplitterResize, true);
-    ads::CDockManager::setConfigFlag(ads::CDockManager::FocusHighlighting, true);
-    docks_ = new ads::CDockManager(this);
 
     functionsModel_ = new FunctionsModel(this);
     stringsModel_ = new StringsModel(this);
     importsModel_ = new ImportsModel(this);
 
-    buildDocks();
+    buildWorkspace();
     palette_ = new Palette(&session_, &commands_, functionsModel_, stringsModel_, this);
     connect(palette_, &Palette::navigateTo, this, [this](quint64 a) { navigate(a); });
     connect(palette_, &Palette::openFile, this, [this](const QString &p) { openFile(p); });
@@ -109,6 +108,7 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), session_(), comma
     cursorLabel_ = new QLabel(this);
     cursorLabel_->setMinimumWidth(260);
     for (QLabel *l : {analysisLabel_, infoLabel_, cursorLabel_}) l->setTextFormat(Qt::PlainText);
+    statusBar()->setSizeGripEnabled(false);
     statusBar()->addWidget(analysisLabel_);
     statusBar()->addWidget(progress_);
     statusBar()->addPermanentWidget(cursorLabel_);
@@ -133,60 +133,93 @@ MainWindow::MainWindow(QWidget *parent) : QMainWindow(parent), session_(), comma
 
 MainWindow::~MainWindow() = default;
 
-void MainWindow::buildDocks() {
-    auto *container = new QWidget;
-    auto *lay = new QVBoxLayout(container);
-    lay->setContentsMargins(0, 0, 0, 0);
-    lay->setSpacing(0);
-    breadcrumb_ = new QLabel(container);
-    breadcrumb_->setTextFormat(Qt::PlainText); // names come from the binary
-    breadcrumb_->setContentsMargins(8, 3, 8, 3);
-    breadcrumb_->setForegroundRole(QPalette::PlaceholderText);
-    listing_ = new ListingView(&session_, container);
-    lay->addWidget(breadcrumb_);
-    lay->addWidget(listing_, 1);
+void MainWindow::buildWorkspace() {
+    auto *workspace = new QWidget(this);
+    auto *layout = new QHBoxLayout(workspace);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(0);
+    setCentralWidget(workspace);
 
-    listingDock_ = new ads::CDockWidget(QStringLiteral("Listing"));
-    listingDock_->setWidget(container);
-    listingDock_->setFeature(ads::CDockWidget::DockWidgetClosable, false);
-    auto *centerArea = docks_->addDockWidget(ads::CenterDockWidgetArea, listingDock_);
+    auto *rail = new QWidget(workspace);
+    rail->setObjectName(QStringLiteral("activityBar"));
+    rail->setFixedWidth(48);
+    auto *railLayout = new QVBoxLayout(rail);
+    railLayout->setContentsMargins(6, 10, 6, 8);
+    sections_ = new QButtonGroup(rail);
+    sidebar_ = new QStackedWidget(workspace);
+    sidebar_->setObjectName(QStringLiteral("sidebar"));
+    sidebar_->setFixedWidth(238);
 
-    functionsPanel_ = new ListPanel(
-        functionsModel_, tr("Functions found by the analysis will appear here."));
-    functionsDock_ = new ads::CDockWidget(QStringLiteral("Functions"));
-    functionsDock_->setWidget(functionsPanel_);
-    auto *leftArea = docks_->addDockWidget(ads::LeftDockWidgetArea, functionsDock_, centerArea);
+    functionsPanel_ = new ListPanel(functionsModel_, tr("No functions found."));
+    stringsPanel_ = new ListPanel(stringsModel_, tr("No strings found."));
+    importsPanel_ = new ListPanel(importsModel_, tr("No imports found."));
+    const auto addSection = [&](ListPanel *panel, const QString &name, const QString &icon, int primaryColumn) {
+        const int index = sidebar_->count();
+        auto *page = new QWidget(sidebar_);
+        auto *column = new QVBoxLayout(page);
+        column->setContentsMargins(8, 8, 8, 0);
+        auto *heading = new QLabel(name, page);
+        heading->setObjectName(QStringLiteral("sectionTitle"));
+        column->addWidget(heading);
+        column->addWidget(panel, 1);
+        panel->findChild<QLineEdit *>()->setPlaceholderText(tr("Filter %1").arg(name.toLower()));
+        auto *view = panel->view();
+        for (int field = 0; field < view->model()->columnCount(); ++field) {
+            view->setColumnHidden(field, field != primaryColumn);
+        }
+        view->header()->hide();
+        sidebar_->addWidget(page);
+        auto *button = new QToolButton(rail);
+        button->setText(icon);
+        button->setToolTip(name);
+        button->setAccessibleName(name);
+        button->setCheckable(true);
+        button->setFixedSize(34, 34);
+        sections_->addButton(button, index);
+        railLayout->addWidget(button);
+        connect(panel, &ListPanel::activated, this, &MainWindow::navigate);
+    };
+    addSection(functionsPanel_, tr("Functions"), QStringLiteral("ƒ"), 0);
+    addSection(stringsPanel_, tr("Strings"), QStringLiteral("≡"), 1);
+    addSection(importsPanel_, tr("Imports"), QStringLiteral("↗"), 0);
+    railLayout->addStretch();
+    connect(sections_, &QButtonGroup::idClicked, this, &MainWindow::showPanel);
+    showPanel(0);
 
-    stringsPanel_ = new ListPanel(
-        stringsModel_, tr("Strings found in the binary will appear here."));
-    stringsDock_ = new ads::CDockWidget(QStringLiteral("Strings"));
-    stringsDock_->setWidget(stringsPanel_);
-    auto *bottomArea = docks_->addDockWidget(ads::BottomDockWidgetArea, stringsDock_, centerArea);
+    auto *center = new QWidget(workspace);
+    auto *column = new QVBoxLayout(center);
+    column->setContentsMargins(0, 0, 0, 0);
+    column->setSpacing(0);
+    breadcrumb_ = new QLabel(tr("Listing"), center);
+    breadcrumb_->setObjectName(QStringLiteral("listingTitle"));
+    breadcrumb_->setTextFormat(Qt::PlainText);
+    breadcrumb_->setContentsMargins(14, 8, 14, 8);
+    listing_ = new ListingView(&session_, center);
+    historyList_ = new QListWidget(center);
+    historyList_->setAccessibleName(tr("History"));
+    historyList_->setMaximumHeight(180);
+    historyList_->hide();
+    column->addWidget(breadcrumb_);
+    column->addWidget(listing_, 1);
+    column->addWidget(historyList_);
+    layout->addWidget(rail);
+    layout->addWidget(sidebar_);
+    layout->addWidget(center, 1);
 
-    importsPanel_ = new ListPanel(
-        importsModel_, tr("Functions the binary imports from shared libraries will appear here."));
-    importsDock_ = new ads::CDockWidget(QStringLiteral("Imports"));
-    importsDock_->setWidget(importsPanel_);
-    docks_->addDockWidgetTabToArea(importsDock_, bottomArea);
-
-    historyList_ = new QListWidget;
-    historyDock_ = new ads::CDockWidget(QStringLiteral("History"));
-    historyDock_->setWidget(historyList_);
-    docks_->addDockWidgetTabToArea(historyDock_, bottomArea);
-    stringsDock_->setAsCurrentTab();
-
-    docks_->setSplitterSizes(leftArea, {300, 1100});
-    docks_->setSplitterSizes(centerArea, {560, 240});
-
-    connect(functionsPanel_, &ListPanel::activated, this, [this](quint64 a) { navigate(a); });
-    connect(stringsPanel_, &ListPanel::activated, this, [this](quint64 a) { navigate(a); });
-    connect(importsPanel_, &ListPanel::activated, this, [this](quint64 a) { navigate(a); });
+    workspace->setStyleSheet(QStringLiteral(
+        "#activityBar, #sidebar { background: #1a2028; border-right: 1px solid #303a47; }"
+        "#activityBar QToolButton { border: 1px solid transparent; border-radius: 4px; font-size: 19px; }"
+        "#activityBar QToolButton:hover { background: #233041; }"
+        "#activityBar QToolButton:checked { background: #263d51; color: #a5d7ff; border-color: #76bce9; }"
+        "#sectionTitle, #listingTitle { font-weight: 600; }"
+        "#listingTitle { background: #1a2028; border-bottom: 1px solid #303a47; }"
+        "#sidebar QLineEdit { padding: 5px; background: #233041; border: 1px solid #36465a; border-radius: 4px; }"
+        "#sidebar QTreeView { border: none; }"));
 }
 
-void MainWindow::showDock(ads::CDockWidget *dock) {
-    dock->toggleView(true);
-    dock->setAsCurrentTab();
-    dock->raise();
+void MainWindow::showPanel(int index) {
+    sidebar_->setCurrentIndex(index);
+    sections_->button(index)->setChecked(true);
 }
 
 void MainWindow::buildCommands() {
@@ -239,23 +272,22 @@ void MainWindow::buildCommands() {
     follow->setShortcuts({QKeySequence(Qt::Key_Return), QKeySequence(Qt::Key_Enter)});
 
     c.add("view.listing", tr("Show listing"), QKeySequence(QStringLiteral("Ctrl+1")), this, [this] {
-        showDock(listingDock_);
         listing_->setFocus();
     });
     c.add("view.functions", tr("Show functions"), QKeySequence(QStringLiteral("Ctrl+2")), this, [this] {
-        showDock(functionsDock_);
+        showPanel(0);
         functionsPanel_->focusFilter();
     });
     c.add("view.strings", tr("Show strings"), QKeySequence(QStringLiteral("Ctrl+3")), this, [this] {
-        showDock(stringsDock_);
+        showPanel(1);
         stringsPanel_->focusFilter();
     });
     c.add("view.imports", tr("Show imports"), QKeySequence(QStringLiteral("Ctrl+4")), this, [this] {
-        showDock(importsDock_);
+        showPanel(2);
         importsPanel_->focusFilter();
     });
     c.add("view.history", tr("Show history"), QKeySequence(QStringLiteral("Ctrl+5")), this,
-          [this] { showDock(historyDock_); });
+          [this] { historyList_->setVisible(!historyList_->isVisible()); });
 
     c.add("start.main", tr("Where is main?"), QKeySequence(), this, [this] {
         const auto &fs = functionsModel_->items();
@@ -270,11 +302,11 @@ void MainWindow::buildCommands() {
         say(tr("No function named main; showing the entry point."));
     });
     c.add("start.imports", tr("What does the binary import?"), QKeySequence(), this, [this] {
-        showDock(importsDock_);
+        showPanel(2);
         importsPanel_->focusFilter();
     });
     c.add("start.strings", tr("Suspicious strings"), QKeySequence(), this, [this] {
-        showDock(stringsDock_);
+        showPanel(1);
         stringsPanel_->setFilter(QStringLiteral("/"));
         stringsPanel_->focusFilter();
     });

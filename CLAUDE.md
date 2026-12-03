@@ -1,7 +1,7 @@
 # dasm — Linux-first disassembler
 
 Design: `docs/design.md`. Decisions: `docs/adr/`. JSON contract: `docs/api/analyze-json.md`.
-Apache-2.0. Core: Rust (cargo workspace). UI: C++ Qt 6 Widgets + Qt Advanced Docking System, bridged with cxx-qt.
+Apache-2.0. Core: Rust (cargo workspace). UI: C++ Qt 6 Widgets, bridged with cxx-qt.
 
 Local-only files (git-ignored): `docs/internal/` holds the plan, handoff, review reports and `KNOWN_ISSUES.md`; `.claude/` holds agent role definitions.
 

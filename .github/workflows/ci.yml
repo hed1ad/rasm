@@ -159,10 +159,9 @@ jobs:
     steps:
       - name: Install toolchain and Qt (Arch)
         if: matrix.os == 'arch'
-        run: pacman -Syu --noconfirm --needed rust gcc cmake ninja git qt6-base qt-advanced-docking-system
+        run: pacman -Syu --noconfirm --needed rust gcc cmake ninja git qt6-base
       - name: Install toolchain and Qt (Debian)
         if: matrix.os == 'debian13'
-        # Qt ADS is not packaged here: ui/CMakeLists.txt falls back to FetchContent.
         run: |
           apt-get update
           apt-get install -y --no-install-recommends build-essential ca-certificates curl git pkg-config \
