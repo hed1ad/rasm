@@ -245,14 +245,21 @@ private slots:
             first.session().queueComment(address, QStringLiteral("saved comment"));
             first.session().queueUndo(false);
             first.session().queueUndo(true);
-            // Closing the window drains accepted edits before dropping the project.
+            // Reopen in the same window with the edits still queued.
+            QVERIFY(open(first));
+            QCOMPARE(first.session().nameAt(address), QStringLiteral("saved_name"));
+            first.session().queueComment(address, QStringLiteral("after reopening"));
+            QTRY_VERIFY(([&] {
+                auto rows = first.session().listingFrom(address, 1);
+                return !rows.empty() && dasm::qstr(rows[0].comment) == QStringLiteral("after reopening");
+            })());
         }
         dasm::MainWindow reopened;
         QVERIFY(open(reopened));
         QCOMPARE(reopened.session().nameAt(address), QStringLiteral("saved_name"));
         auto rows = reopened.session().listingFrom(address, 1);
         QVERIFY(!rows.empty());
-        QCOMPARE(dasm::qstr(rows[0].comment), QStringLiteral("saved comment"));
+        QCOMPARE(dasm::qstr(rows[0].comment), QStringLiteral("after reopening"));
         QVERIFY(reopened.session().status().can_undo);
     }
 

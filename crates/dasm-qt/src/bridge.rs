@@ -308,6 +308,7 @@ pub struct SessionObjectRust {
     edits: Option<EditQueue>,
     /// Number of the latest open request; only that one may install.
     open_seq: Arc<AtomicU64>,
+    opening: bool,
 }
 
 impl SessionObjectRust {
@@ -386,17 +387,33 @@ fn err_text(e: &dyn std::fmt::Display) -> QString {
 }
 
 impl qobject::SessionObject {
-    fn start_open(self: Pin<&mut Self>, source: open::Source) {
+    fn start_open(mut self: Pin<&mut Self>, source: open::Source) {
         let thread = self.qt_thread();
         // The last *requested* open wins, not the last one to finish.
         let seq_counter = Arc::clone(&self.rust().open_seq);
         let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut state = self.as_mut().rust_mut();
+        state.opening = true;
+        let (ready, barrier) = std::sync::mpsc::channel();
+        if let Some(edits) = &state.edits {
+            let _ = edits.sender.send(Box::new(move || {
+                let _ = ready.send(());
+            }));
+        } else {
+            let _ = ready.send(());
+        }
         std::thread::spawn(move || {
+            // Drain accepted writes before reading the destination journal.
+            let _ = barrier.recv();
+            if !is_latest(&seq_counter, seq) {
+                return;
+            }
             let built = open::build_session(&source);
             let _ = thread.queue(move |mut obj| {
                 if !is_latest(&obj.rust().open_seq, seq) {
                     return; // superseded by a newer request: drop the result
                 }
+                obj.as_mut().rust_mut().opening = false;
                 match built {
                     Ok(session) => obj.as_mut().install(session),
                     Err(message) => obj.error_occurred(&QString::from(&message)),
@@ -443,6 +460,10 @@ impl qobject::SessionObject {
         mut self: Pin<&mut Self>,
         edit: impl FnOnce(&Session) -> Result<(), dasm_core::Error> + Send + 'static,
     ) {
+        if self.rust().opening {
+            self.error_occurred(&qs("wait for the project to open before editing"));
+            return;
+        }
         let Some(session) = self.rust().session.clone() else {
             self.error_occurred(&qs("no file is open"));
             return;

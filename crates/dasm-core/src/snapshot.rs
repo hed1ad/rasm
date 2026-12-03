@@ -165,6 +165,7 @@ pub struct UndoInfo {
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     generation: u64,
+    analysis_input_revision: u64,
     program: Arc<Program>,
     user: Arc<UserState>,
     analysis: Arc<AnalysisResults>,
@@ -178,6 +179,7 @@ impl Snapshot {
         let user = UserState::new(program.image().memory.clone());
         Snapshot {
             generation: 0,
+            analysis_input_revision: 0,
             program,
             user: Arc::new(user),
             analysis: Arc::new(AnalysisResults::default()),
@@ -208,6 +210,12 @@ impl Snapshot {
     #[must_use]
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Revision of the user state relevant to the analysis driver.
+    #[must_use]
+    pub fn analysis_input_revision(&self) -> u64 {
+        self.analysis_input_revision
     }
 
     /// Immutable program.
@@ -538,22 +546,44 @@ impl SnapshotHub {
     /// not blocked meanwhile. Listeners are notified after the lock is
     /// released.
     pub fn update(&self, f: impl FnOnce(&Snapshot) -> Snapshot) -> u64 {
+        self.update_if(|old| Some(f(old)))
+            .unwrap_or_else(|| self.load().generation())
+    }
+
+    /// Publishes an update only when the callback accepts the current snapshot.
+    /// The callback runs under the same writer lock as [`Self::update`].
+    pub fn update_if(&self, f: impl FnOnce(&Snapshot) -> Option<Snapshot>) -> Option<u64> {
         let generation = {
             let _guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
             let old = self.current.load();
-            let mut next = f(&old);
+            let mut next = f(&old)?;
             next.generation = old.generation.saturating_add(1);
             let generation = next.generation;
             self.current.store(Arc::new(next));
             generation
         };
         self.notify(generation);
-        generation
+        Some(generation)
     }
 
     /// Publishes a new user layer.
     pub fn publish_user(&self, user: UserState, undo: UndoInfo) -> u64 {
         self.update(|s| s.with_user(user, undo))
+    }
+
+    pub(crate) fn publish_user_edit(
+        &self,
+        user: UserState,
+        undo: UndoInfo,
+        affects_analysis: bool,
+    ) {
+        self.update(|current| {
+            let mut next = current.with_user(user, undo);
+            if affects_analysis {
+                next.analysis_input_revision = current.analysis_input_revision.saturating_add(1);
+            }
+            next
+        });
     }
 
     /// Merges analysis changes into the *current* results under the

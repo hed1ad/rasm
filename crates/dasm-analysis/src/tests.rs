@@ -452,7 +452,7 @@ mod x86 {
     #[test]
     fn guarded_jump_tables_extend_unsized_function_cfg_and_xrefs() {
         for relative in [false, true] {
-            for malformed in [false, true] {
+            for (malformed, bypass) in [(false, false), (true, false), (false, true)] {
                 let mut code = vec![0xcc; 0x40];
                 // cmp edi, 1; ja 0x1030
                 code[..5].copy_from_slice(&[0x83, 0xff, 1, 0x77, 0x2b]);
@@ -489,10 +489,21 @@ mod x86 {
                     )
                     .unwrap()
                 };
-                let entry = Address(0x1000);
+                let entry = if bypass {
+                    let mut prefix = vec![0xcc; 16];
+                    // The guarded path is decoded first. A later branch enters
+                    // the first instruction after the guard directly.
+                    prefix[..4].copy_from_slice(&[0x74, 6, 0xeb, 0x0c]);
+                    prefix[8..10].copy_from_slice(&[0xeb, 0x0b]);
+                    prefix.extend(code);
+                    code = prefix;
+                    Address(0x0ff0)
+                } else {
+                    Address(0x1000)
+                };
                 let image = LoadedImage {
                     memory: MemoryMap::new(vec![
-                        region(0x1000, code, Permissions::RX),
+                        region(entry.get(), code, Permissions::RX),
                         region(0x2000, table, Permissions::R),
                     ])
                     .unwrap(),
@@ -516,8 +527,13 @@ mod x86 {
                     .filter(|edge| edge.kind == EdgeKind::Switch)
                     .map(|edge| edge.target)
                     .collect();
-                if malformed {
+                if malformed || bypass {
                     assert!(targets.is_empty());
+                    assert!(
+                        snap.analysis()
+                            .function_containing(Address(0x1020))
+                            .is_none()
+                    );
                 } else {
                     let targets_expected = [Address(0x1020), Address(0x1028)];
                     assert_eq!(targets, targets_expected.map(Target::Direct));

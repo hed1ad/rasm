@@ -148,6 +148,7 @@ struct State {
     hub: Option<Arc<SnapshotHub>>,
     phase: Phase,
     generation: u64,
+    input_revision: u64,
     working: AnalysisResults,
     pending: Vec<Pending>,
     running: BTreeMap<Key, RunInfo>,
@@ -180,6 +181,8 @@ enum Event {
 }
 
 struct Publish {
+    generation: u64,
+    input_revision: u64,
     hub: Arc<SnapshotHub>,
     deltas: Vec<AnalysisDelta>,
     reset: bool,
@@ -302,6 +305,7 @@ impl Scheduler {
             hub: None,
             phase: Phase::NotStarted,
             generation: 0,
+            input_revision: 0,
             working: AnalysisResults::default(),
             pending: (0..n).map(|_| Pending::default()).collect(),
             running: BTreeMap::new(),
@@ -576,6 +580,8 @@ impl Shared {
         };
         if let Some(job) = job {
             let Publish {
+                generation,
+                input_revision,
                 hub,
                 deltas,
                 reset,
@@ -594,24 +600,42 @@ impl Shared {
                 let slice: Vec<AnalysisDelta> = deltas.by_ref().take(128).collect();
                 let last = deltas.peek().is_none();
                 let progress = progress.clone();
-                hub.update_analysis(|r| {
-                    if reset_now {
-                        *r = AnalysisResults::default();
+                let applied = hub.update_if(|current| {
+                    if current.analysis_input_revision() != input_revision
+                        || lock(&self.state).generation != generation
+                    {
+                        return None;
                     }
+                    let mut results = if reset_now {
+                        AnalysisResults::default()
+                    } else {
+                        current.analysis().clone()
+                    };
                     for d in slice {
-                        r.apply(d);
+                        results.apply(d);
                     }
                     if last {
-                        r.progress = progress;
+                        results.progress = progress;
                     }
+                    Some(current.with_analysis(results))
                 });
+                if applied.is_none() {
+                    break;
+                }
             }
             if self.cancelled.load(Ordering::Relaxed) {
                 let p = AnalysisProgress {
                     state: AnalysisState::Cancelled,
                     ..progress
                 };
-                hub.update_analysis(|r| r.progress = p);
+                hub.update_if(|current| {
+                    if lock(&self.state).generation != generation {
+                        return None;
+                    }
+                    let mut results = current.analysis().clone();
+                    results.progress = p;
+                    Some(current.with_analysis(results))
+                });
             }
             let mut st = lock(&self.state);
             st.publishing = false;
@@ -651,6 +675,8 @@ impl Shared {
         st.last_publish = Instant::now();
         st.publishing = true;
         Some(Publish {
+            generation: st.generation,
+            input_revision: st.input_revision,
             hub,
             deltas: std::mem::take(&mut st.to_publish),
             reset: std::mem::take(&mut st.reset_results),
@@ -1253,6 +1279,7 @@ impl Shared {
         st.gc_dirty = false;
         st.current_pass = None;
         let snap = hub.load();
+        st.input_revision = snap.analysis_input_revision();
         let regions: Vec<AddressRange> = snap
             .memory()
             .regions()

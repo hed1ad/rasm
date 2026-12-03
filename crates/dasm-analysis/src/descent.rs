@@ -67,6 +67,36 @@ pub(crate) fn descend(
     extent: Option<u64>,
     cancel: &CancelToken,
 ) -> Result<Descent, Error> {
+    let mut retries = SwitchRetries::default();
+    loop {
+        let (result, rejected) =
+            descend_once(snap, entry, source, tail, extent, cancel, &mut retries)?;
+        if rejected.is_empty() {
+            return Ok(result);
+        }
+        // Later-decoded paths can enter a dispatch without taking its guard.
+        // Re-run without those guesses so their blocks, calls and return
+        // evidence cannot survive as reachable code.
+        retries.excluded.extend(rejected);
+        cancel.check()?;
+    }
+}
+
+#[derive(Default)]
+struct SwitchRetries {
+    excluded: BTreeSet<Address>,
+    steps: usize,
+}
+
+fn descend_once(
+    snap: &Snapshot,
+    entry: Address,
+    source: FunctionSource,
+    tail: TailSet,
+    extent: Option<u64>,
+    cancel: &CancelToken,
+    retries: &mut SwitchRetries,
+) -> Result<(Descent, Vec<Address>), Error> {
     let results = snap.analysis();
     let program = snap.program();
     let is_tail = |t: Address| {
@@ -86,6 +116,8 @@ pub(crate) fn descend(
     let mut leaders: BTreeSet<Address> = BTreeSet::from([entry]);
     let mut tails: BTreeSet<Address> = BTreeSet::new();
     let mut switches = BTreeMap::new();
+    let mut switch_windows: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
+    let mut branch_targets = BTreeSet::from([entry]);
     // Instruction that falls straight into another function's entry.
     let mut fall_out: BTreeMap<Address, Address> = BTreeMap::new();
     let mut prev: Option<Address> = None;
@@ -95,7 +127,6 @@ pub(crate) fn descend(
     let mut returns = false;
     let mut reachable_returns = None;
     let mut blocked_calls = BTreeSet::new();
-    let mut steps = 0usize;
     // Roots started at uncovered gaps inside the function's declared range.
     let mut gap_roots: BTreeSet<Address> = BTreeSet::new();
     let range_end = extent.and_then(|n| entry.checked_add(n));
@@ -107,13 +138,13 @@ pub(crate) fn descend(
                 if insns.contains_key(&pc) {
                     break;
                 }
-                if steps >= MAX_FUNCTION_INSNS {
+                if retries.steps >= MAX_FUNCTION_INSNS {
                     return Err(Error::InvalidOperation(format!(
                         "function at {entry} exceeded its instruction budget"
                     )));
                 }
-                steps += 1;
-                if steps % CANCEL_STRIDE == 0 {
+                retries.steps += 1;
+                if retries.steps % CANCEL_STRIDE == 0 {
                     cancel.check()?;
                 }
                 if pc != entry && is_tail(pc) {
@@ -140,6 +171,20 @@ pub(crate) fn descend(
                     next.filter(|&a| pc >= entry && range_end.is_some_and(|end| a < end))
                 {
                     boundaries.insert(boundary);
+                }
+                match d.flow {
+                    Flow::Jump {
+                        target: Target::Direct(target),
+                    }
+                    | Flow::ConditionalJump {
+                        target: Target::Direct(target),
+                    }
+                    | Flow::Call {
+                        target: Target::Direct(target),
+                    } => {
+                        branch_targets.insert(target);
+                    }
+                    _ => {}
                 }
                 let mut blocked = false;
                 match d.flow {
@@ -192,27 +237,37 @@ pub(crate) fn descend(
                             next = Some(address);
                         }
                         window.reverse();
-                        let targets = [3, 4, 6, 7].into_iter().find_map(|count| {
-                            let suffix = window.get(window.len().checked_sub(count)?..)?;
-                            // Skip known entries into the middle of the guard or dispatch.
-                            if suffix
-                                .iter()
-                                .enumerate()
-                                .any(|(i, a)| i != 0 && i != 2 && leaders.contains(a))
-                            {
-                                return None;
+                        let targets = (!retries.excluded.contains(&pc))
+                            .then(|| {
+                                [3, 4, 6, 7].into_iter().find_map(|count| {
+                                    let suffix = window.get(window.len().checked_sub(count)?..)?;
+                                    // Skip known entries into the middle of the guard or dispatch.
+                                    if suffix
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(i, a)| i != 0 && i != 2 && leaders.contains(a))
+                                    {
+                                        return None;
+                                    }
+                                    let targets =
+                                        snap.arch().jump_table_targets(snap.memory(), suffix);
+                                    (!targets.is_empty()
+                                        && targets.iter().all(|t| {
+                                            *t != pc
+                                                && !is_tail(*t)
+                                                && !in_user_data(snap, *t)
+                                                && range_end
+                                                    .is_none_or(|end| entry <= *t && *t < end)
+                                        }))
+                                    .then_some((suffix, targets))
+                                })
+                            })
+                            .flatten();
+                        if let Some((suffix, targets)) = targets {
+                            if let Some(interior) = suffix.get(1..) {
+                                switch_windows.insert(pc, interior.to_vec());
                             }
-                            let targets = snap.arch().jump_table_targets(snap.memory(), suffix);
-                            (!targets.is_empty()
-                                && targets.iter().all(|t| {
-                                    *t != pc
-                                        && !is_tail(*t)
-                                        && !in_user_data(snap, *t)
-                                        && range_end.is_none_or(|end| entry <= *t && *t < end)
-                                }))
-                            .then_some(targets)
-                        });
-                        if let Some(targets) = targets {
+                            branch_targets.extend(targets.iter().copied());
                             leaders.extend(targets.iter().copied());
                             work.extend(targets.iter().copied());
                             switches.insert(pc, targets);
@@ -277,6 +332,15 @@ pub(crate) fn descend(
     }
     let _ = prev;
 
+    let rejected = switch_windows
+        .into_iter()
+        .filter_map(|(site, interior)| {
+            interior
+                .iter()
+                .any(|address| branch_targets.contains(address))
+                .then_some(site)
+        })
+        .collect();
     let blocks = build_blocks(
         &insns,
         &leaders,
@@ -302,12 +366,15 @@ pub(crate) fn descend(
         },
         source,
     };
-    Ok(Descent {
-        function,
-        calls: calls.into_iter().collect(),
-        deps: deps.into_iter().collect(),
-        steps,
-    })
+    Ok((
+        Descent {
+            function,
+            calls: calls.into_iter().collect(),
+            deps: deps.into_iter().collect(),
+            steps: retries.steps,
+        },
+        rejected,
+    ))
 }
 
 /// Splits decoded instructions into basic blocks at leaders and gaps.
