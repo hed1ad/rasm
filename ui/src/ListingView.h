@@ -102,6 +102,7 @@ private:
     rust::Vec<RowDto> rows_;
     bool rowsValid_ = false;
     quint64 rowsTop_ = 0;
+    quint64 rowsGeneration_ = 0;
     int rowsWanted_ = 0;
 
     std::vector<Hit> hits_;

@@ -115,7 +115,9 @@ QString ListingView::rowLabel(int i) const {
 bool ListingView::editing() const { return editor_->isVisible(); }
 
 void ListingView::fetchRows(quint64 from, int count) {
+    const quint64 generation = s_->status().generation;
     rows_ = s_->listingFrom(from, count);
+    rowsGeneration_ = generation;
     if (!rows_.empty()) top_ = rows_[0].addr; // align to an item boundary
     rowsTop_ = top_;
     rowsWanted_ = count;
@@ -186,10 +188,25 @@ void ListingView::goTo(quint64 addr) {
 void ListingView::scrollRows(int n) {
     if (n == 0) return;
     ensureRows();
+    bool reused = false;
     if (n > 0) {
         const auto count = static_cast<size_t>(n);
         if (count < rows_.size()) {
             top_ = rows_[count].addr;
+            const quint64 generation = s_->status().generation;
+            const RowDto &last = rows_[rows_.size() - 1];
+            if (generation == rowsGeneration_ && last.len > 0 && last.addr <= UINT64_MAX - last.len) {
+                auto tail = s_->listingFrom(last.addr + last.len, n);
+                // Keep one coherent page when analysis publishes during the fetch.
+                if (generation == s_->status().generation &&
+                    (tail.empty() || tail[0].addr > last.addr)) {
+                    std::rotate(rows_.begin(), rows_.begin() + n, rows_.end());
+                    rows_.truncate(rows_.size() - count);
+                    for (auto &row : tail) rows_.push_back(std::move(row));
+                    rowsTop_ = top_;
+                    reused = true;
+                }
+            }
         } else {
             auto r = s_->listingFrom(top_, n + 1);
             if (!r.empty()) top_ = r[r.size() - 1].addr;
@@ -198,7 +215,7 @@ void ListingView::scrollRows(int n) {
         auto r = s_->listingBefore(top_, -n);
         if (!r.empty()) top_ = r[0].addr;
     }
-    rowsValid_ = false;
+    rowsValid_ = reused;
     syncScrollbar();
     viewport()->update();
     scheduleFocusReport();
@@ -320,6 +337,10 @@ void ListingView::paintEvent(QPaintEvent *) {
     const int mnemX = labelX + labelChars * cw;
     const int opsX = mnemX + kMnemonicChars * cw;
     const int base = (lh - fm.height()) / 2 + fm.ascent();
+    QFont hoverFont = font_;
+    hoverFont.setUnderline(true);
+    QFont labelFont = font_;
+    labelFont.setBold(true);
 
     for (size_t i = 0; i < rows_.size(); ++i) {
         const RowDto &r = rows_[i];
@@ -345,13 +366,11 @@ void ListingView::paintEvent(QPaintEvent *) {
         p.drawText(bytesX, ty, fm.elidedText(qstr(r.bytes), Qt::ElideRight, labelX - bytesX - cw));
 
         if (r.label.size() > 0) {
-            QFont f = font_;
-            f.setBold(r.is_function);
-            p.setFont(f);
+            if (r.is_function) p.setFont(labelFont);
             p.setPen(r.is_function ? th.label : th.link);
             const QString lab = fm.elidedText(qstr(r.label), Qt::ElideRight, (labelChars - 1) * cw);
             p.drawText(labelX, ty, lab + QLatin1Char(':'));
-            p.setFont(font_);
+            if (r.is_function) p.setFont(font_);
         }
 
         p.setPen(r.kind == 0 ? th.token(Mnemonic) : th.dim);
@@ -365,21 +384,20 @@ void ListingView::paintEvent(QPaintEvent *) {
             const QString text = qstr(t.text);
             const int w = fm.horizontalAdvance(text);
             const bool linked = t.has_target;
-            QFont f = font_;
+            bool hot = false;
             if (linked) {
                 const QRect rect(x, y, w, lh);
-                const bool hot = hover_ >= 0 && static_cast<size_t>(hover_) == hits_.size();
-                f.setUnderline(hot);
+                hot = hover_ >= 0 && static_cast<size_t>(hover_) == hits_.size();
                 hits_.push_back({rect, t.target});
                 p.setPen(th.link);
             } else {
                 p.setPen(th.token(t.kind));
             }
-            p.setFont(f);
+            if (hot) p.setFont(hoverFont);
             p.drawText(x, ty, text);
+            if (hot) p.setFont(font_);
             x += w;
         }
-        p.setFont(font_);
         if (r.comment.size() > 0) {
             p.setPen(th.token(Comment));
             p.drawText(x + 2 * cw, ty, QStringLiteral("; ") + qstr(r.comment));

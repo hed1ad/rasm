@@ -186,6 +186,19 @@ private slots:
         QCOMPARE(spy.at(0).at(0).toULongLong(), quint64(0x401010));
     }
 
+    void forwardScrollKeepsRowsAlignedAcrossRegions() {
+        for (int step = 0; step < 32; ++step) {
+            wheel(-120);
+            paint();
+            const auto expected = s_->listingFrom(lv_->topAddress(), lv_->rowCount());
+            QCOMPARE(expected.size(), static_cast<size_t>(lv_->rowCount()));
+            for (int row = 0; row < lv_->rowCount(); ++row) {
+                QCOMPARE(lv_->rowAddress(row), expected[static_cast<size_t>(row)].addr);
+            }
+        }
+        QVERIFY(lv_->topAddress() >= 0x402000);
+    }
+
     void realBinaryLatency() {
         const auto path = qEnvironmentVariable("DASM_BENCH_BINARY");
         if (path.isEmpty()) QSKIP("Set DASM_BENCH_BINARY to an ELF file");

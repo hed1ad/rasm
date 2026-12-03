@@ -62,7 +62,7 @@ fn open_path(path: &str) -> Result<Session, dasm_core::Error> {
     let mut analysis = dasm_analysis::Config::default();
     // Leave CPU time for the event loop and listing renderer while opening
     // large programs. The headless CLI keeps its own scheduler defaults.
-    analysis.threads = analysis.threads.min(4);
+    analysis.threads = analysis.threads.min(2);
     let driver = dasm_analysis::Scheduler::new(analysis)?;
     Session::open(
         program,

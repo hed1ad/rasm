@@ -602,6 +602,10 @@ impl AnalysisResults {
     /// block starts closest below `addr` first (ties: lower entry first).
     #[must_use]
     pub fn functions_containing(&self, addr: Address) -> Vec<&Arc<Function>> {
+        self.containing_functions(addr).collect()
+    }
+
+    fn containing_functions(&self, addr: Address) -> impl Iterator<Item = &Arc<Function>> {
         let lo = Address(
             addr.get()
                 .saturating_sub(self.max_block_len.saturating_sub(1)),
@@ -610,16 +614,15 @@ impl AnalysisResults {
             .range(lo..=addr)
             .rev()
             .flat_map(|(_, owners)| owners.iter())
-            .filter(|(_, end)| addr < **end)
+            .filter(move |(_, end)| addr < **end)
             .filter_map(|(entry, _)| self.functions.get(entry))
-            .collect()
     }
 
     /// The function a user most likely means at `addr`: the first of
     /// [`AnalysisResults::functions_containing`].
     #[must_use]
     pub fn function_containing(&self, addr: Address) -> Option<&Arc<Function>> {
-        self.functions_containing(addr).into_iter().next()
+        self.containing_functions(addr).next()
     }
 
     /// Distinct xrefs pointing at `to`, in (from, to, kind) order.
