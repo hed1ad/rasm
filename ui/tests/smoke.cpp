@@ -91,12 +91,12 @@ int main(int argc, char **argv) {
     CHECK(win.session().rename(mainAddr, QStringLiteral("my_entry")).isEmpty());
     CHECK(waitFor([&] { return win.session().nameAt(mainAddr) == QStringLiteral("my_entry"); }));
     CHECK(waitFor([&] { return win.commands().find(QStringLiteral("edit.undo"))->action->isEnabled(); }));
+    CHECK(!win.palette()->search(QStringLiteral("undo")).empty());
     CHECK(win.commands().run(QStringLiteral("edit.undo")));
     CHECK(waitFor([&] { return win.session().nameAt(mainAddr) != QStringLiteral("my_entry"); }));
     CHECK(!win.session().rename(mainAddr, QStringLiteral("bad name")).isEmpty()); // rejected, no dialog
 
     // Palette finds commands and functions.
-    CHECK(!win.palette()->search(QStringLiteral("undo")).empty());
     CHECK(!win.palette()->search(QStringLiteral("main")).empty());
     CHECK(win.palette()->search(QString()).size() >= 10);
     CHECK(dasm::Palette::fuzzyScore(QStringLiteral("gtd"), QStringLiteral("Go to address")) >= 0);

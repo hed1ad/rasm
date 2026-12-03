@@ -97,7 +97,7 @@ fn miss_skip(addr: Address, ascii: usize, s16: usize, s32: usize) -> usize {
 }
 
 /// A string at the start of `bytes`, or how far ahead to look next.
-fn detect(bytes: &[u8], addr: Address, cfg: &StringsConfig) -> Detect {
+fn detect(bytes: &[u8], addr: Address, cfg: &StringsConfig, dead: &mut [u64; 4]) -> Detect {
     let tail = bytes;
     // ASCII / UTF-8: scan one run of text characters.
     let mut i = 0usize;
@@ -160,10 +160,17 @@ fn detect(bytes: &[u8], addr: Address, cfg: &StringsConfig) -> Detect {
     let mut s32 = 0usize;
     // UTF-32.
     if addr.get() % 4 == 0 {
-        for (enc, big) in [
+        for ((enc, big), dead_until) in [
             (StringEncoding::Utf32Le, false),
             (StringEncoding::Utf32Be, true),
-        ] {
+        ]
+        .into_iter()
+        .zip(dead.iter_mut().take(2))
+        {
+            if addr.get() < *dead_until {
+                s32 = s32.max((*dead_until - addr.get()) as usize);
+                continue;
+            }
             let mut units = Vec::new();
             let mut term = false;
             for ch in tail.as_chunks::<4>().0.iter().take(cfg.max_len / 4 + 1) {
@@ -185,6 +192,10 @@ fn detect(bytes: &[u8], addr: Address, cfg: &StringsConfig) -> Detect {
                 units.push(u);
             }
             s32 = s32.max(units.len() * 4);
+            // A failed text run cannot produce a hit from an aligned suffix.
+            if units.len() < cfg.max_len / 4 && (!term || units.len() < cfg.min_len_wide) {
+                *dead_until = addr.get().saturating_add((units.len() * 4) as u64);
+            }
             if (term || units.len() >= cfg.max_len / 4) && units.len() >= cfg.min_len_wide {
                 let value: String = units.iter().filter_map(|u| char::from_u32(*u)).collect();
                 let used = (units.len() + usize::from(term)) * 4;
@@ -202,10 +213,17 @@ fn detect(bytes: &[u8], addr: Address, cfg: &StringsConfig) -> Detect {
     }
     // UTF-16.
     if addr.get() % 2 == 0 {
-        for (enc, big) in [
+        for ((enc, big), dead_until) in [
             (StringEncoding::Utf16Le, false),
             (StringEncoding::Utf16Be, true),
-        ] {
+        ]
+        .into_iter()
+        .zip(dead.iter_mut().skip(2).take(2))
+        {
+            if addr.get() < *dead_until {
+                s16 = s16.max((*dead_until - addr.get()) as usize);
+                continue;
+            }
             let mut units: Vec<u16> = Vec::new();
             let mut term = false;
             for ch in tail.as_chunks::<2>().0.iter().take(cfg.max_len / 2 + 1) {
@@ -227,6 +245,10 @@ fn detect(bytes: &[u8], addr: Address, cfg: &StringsConfig) -> Detect {
                 units.push(u);
             }
             s16 = s16.max(units.len() * 2);
+            // A failed text run cannot produce a hit from an aligned suffix.
+            if units.len() < cfg.max_len / 2 && (!term || units.len() < cfg.min_len_wide) {
+                *dead_until = addr.get().saturating_add((units.len() * 2) as u64);
+            }
             if (term || units.len() >= cfg.max_len / 2) && units.len() >= cfg.min_len_wide {
                 let used = (units.len() + usize::from(term)) * 2;
                 return Detect::Hit(
@@ -278,12 +300,13 @@ fn scan_region(
         };
         let limit = limit as usize;
         let mut i = 0usize;
+        let mut dead = [0; 4];
         while i < limit {
             if i % 4096 == 0 {
                 cancel.check()?;
             }
             let addr = Address(pos + i as u64);
-            let found = bytes.get(i..).map(|t| detect(t, addr, cfg));
+            let found = bytes.get(i..).map(|t| detect(t, addr, cfg, &mut dead));
             match found {
                 Some(Detect::Hit(lit, used)) if !user_data_blocks(snap, addr) => {
                     out.push(lit);

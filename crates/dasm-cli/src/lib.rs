@@ -80,19 +80,8 @@ pub fn run(
     }
 }
 
-/// Makes text from untrusted sources (file names stored in a project, paths)
-/// safe for a terminal: control characters, escape sequences included,
-/// are shown escaped (`\u{1b}`) instead of being interpreted.
 fn sanitize(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if c.is_control() {
-            out.extend(c.escape_debug());
-        } else {
-            out.push(c);
-        }
-    }
-    out
+    dasm_core::sanitize_for_display(text).into_owned()
 }
 
 /// The error chain, with a hint for the errors a user can act on.
@@ -146,7 +135,10 @@ mod tests {
 
     #[test]
     fn control_characters_are_escaped() {
-        assert_eq!(sanitize("a\u{1b}[31mb\nc\u{7}"), "a\\u{1b}[31mb\\nc\\u{7}");
+        assert_eq!(
+            sanitize("a\u{1b}[31mb\nc\u{7}"),
+            "a\\u{1b}[31mb\\u{a}c\\u{7}"
+        );
         assert_eq!(sanitize("plain Ünïcode"), "plain Ünïcode");
     }
 }

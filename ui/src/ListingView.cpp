@@ -19,7 +19,7 @@ namespace {
 constexpr int kScale = 1'000'000; // scrollbar resolution
 constexpr int kWheelRowsPerStep = 3;
 constexpr int kLabelChars = 22;
-constexpr int kBytesChars = 31;
+constexpr int kBytesChars = 24;
 constexpr int kMnemonicChars = 8;
 } // namespace
 
@@ -46,10 +46,15 @@ ListingView::ListingView(SessionObject *session, QWidget *parent)
         s_->setFocus(cursor_, top_, end);
     });
 
+    verticalScrollBar()->installEventFilter(this);
     connect(verticalScrollBar(), &QScrollBar::actionTriggered, this,
             [this](int a) { onScrollAction(a); });
     connect(verticalScrollBar(), &QScrollBar::sliderMoved, this, [this](int v) {
         if (total_ == 0) return;
+        if (v >= kScale) {
+            onScrollAction(QAbstractSlider::SliderToMaximum);
+            return;
+        }
         const long double frac =
             std::clamp(static_cast<long double>(v) / kScale, 0.0L, 1.0L);
         quint64 off = static_cast<quint64>(frac * static_cast<long double>(total_));
@@ -110,7 +115,9 @@ QString ListingView::rowLabel(int i) const {
 bool ListingView::editing() const { return editor_->isVisible(); }
 
 void ListingView::fetchRows(quint64 from, int count) {
+    const quint64 generation = s_->status().generation;
     rows_ = s_->listingFrom(from, count);
+    rowsGeneration_ = generation;
     if (!rows_.empty()) top_ = rows_[0].addr; // align to an item boundary
     rowsTop_ = top_;
     rowsWanted_ = count;
@@ -132,8 +139,9 @@ int ListingView::rowIndexOf(quint64 addr) const {
 
 void ListingView::reload() {
     const StatusDto st = s_->status();
-    addrWidth_ = std::max<int>(8, st.addr_width);
     total_ = s_->mappedSize();
+    const quint64 last = total_ == 0 ? 0 : s_->offsetToAddress(total_ - 1);
+    addrWidth_ = std::max(6, static_cast<int>(QString::number(last, 16).size()));
     rowsValid_ = false;
     hasCursor_ = false; // a new session: nothing of the old one carries over
     top_ = 0;
@@ -180,10 +188,25 @@ void ListingView::goTo(quint64 addr) {
 void ListingView::scrollRows(int n) {
     if (n == 0) return;
     ensureRows();
+    bool reused = false;
     if (n > 0) {
         const auto count = static_cast<size_t>(n);
         if (count < rows_.size()) {
             top_ = rows_[count].addr;
+            const quint64 generation = s_->status().generation;
+            const RowDto &last = rows_[rows_.size() - 1];
+            if (generation == rowsGeneration_ && last.len > 0 && last.addr <= UINT64_MAX - last.len) {
+                auto tail = s_->listingFrom(last.addr + last.len, n);
+                // Keep one coherent page when analysis publishes during the fetch.
+                if (generation == s_->status().generation &&
+                    (tail.empty() || tail[0].addr > last.addr)) {
+                    std::rotate(rows_.begin(), rows_.begin() + n, rows_.end());
+                    rows_.truncate(rows_.size() - count);
+                    for (auto &row : tail) rows_.push_back(std::move(row));
+                    rowsTop_ = top_;
+                    reused = true;
+                }
+            }
         } else {
             auto r = s_->listingFrom(top_, n + 1);
             if (!r.empty()) top_ = r[r.size() - 1].addr;
@@ -192,7 +215,7 @@ void ListingView::scrollRows(int n) {
         auto r = s_->listingBefore(top_, -n);
         if (!r.empty()) top_ = r[0].addr;
     }
-    rowsValid_ = false;
+    rowsValid_ = reused;
     syncScrollbar();
     viewport()->update();
     scheduleFocusReport();
@@ -267,9 +290,19 @@ void ListingView::onScrollAction(int action) {
 
 void ListingView::scheduleFocusReport() { focusTimer_.start(); }
 
+int ListingView::listingColumnBudget(int charWidth) const {
+    // Preserve space for a linked operand when the dock is narrow or
+    // the platform selects a larger fixed-width font.
+    constexpr int operandChars = 18;
+    return std::clamp((viewport()->width() - 14) / charWidth - addrWidth_ - 2
+                          - kMnemonicChars - operandChars,
+                      8, kBytesChars + kLabelChars);
+}
+
 int ListingView::labelColumnX() const {
-    const int cw = QFontMetrics(font_).horizontalAdvance(QLatin1Char('0'));
-    return 14 + (addrWidth_ + 2 + kBytesChars) * cw;
+    const int cw = std::max(1, QFontMetrics(font_).horizontalAdvance(QLatin1Char('0')));
+    const int bytesChars = std::min(kBytesChars, listingColumnBudget(cw) * 3 / 5);
+    return 14 + (addrWidth_ + 2 + bytesChars) * cw;
 }
 
 void ListingView::paintEvent(QPaintEvent *) {
@@ -283,7 +316,7 @@ void ListingView::paintEvent(QPaintEvent *) {
         p.setPen(th.dim);
         p.drawText(viewport()->rect(), Qt::AlignCenter | Qt::TextWordWrap,
                    tr("No file is open.\nPress Ctrl+K and type \"open <path>\", "
-                      "drop a file here, or start with --mock."));
+                      "or drop a file here."));
         return;
     }
     ensureRows();
@@ -296,13 +329,18 @@ void ListingView::paintEvent(QPaintEvent *) {
 
     const QFontMetrics fm(font_);
     const int lh = lineHeight();
-    const int cw = fm.horizontalAdvance(QLatin1Char('0'));
+    const int cw = std::max(1, fm.horizontalAdvance(QLatin1Char('0')));
     const int addrX = 14;
     const int bytesX = addrX + (addrWidth_ + 2) * cw;
-    const int labelX = bytesX + kBytesChars * cw;
-    const int mnemX = labelX + kLabelChars * cw;
+    const int labelX = labelColumnX();
+    const int labelChars = listingColumnBudget(cw) - (labelX - bytesX) / cw;
+    const int mnemX = labelX + labelChars * cw;
     const int opsX = mnemX + kMnemonicChars * cw;
     const int base = (lh - fm.height()) / 2 + fm.ascent();
+    QFont hoverFont = font_;
+    hoverFont.setUnderline(true);
+    QFont labelFont = font_;
+    labelFont.setBold(true);
 
     for (size_t i = 0; i < rows_.size(); ++i) {
         const RowDto &r = rows_[i];
@@ -325,42 +363,41 @@ void ListingView::paintEvent(QPaintEvent *) {
 
         p.setPen(th.dim);
         p.drawText(addrX, ty, hexAddr(r.addr, addrWidth_));
-        p.drawText(bytesX, ty, qstr(r.bytes));
+        p.drawText(bytesX, ty, fm.elidedText(qstr(r.bytes), Qt::ElideRight, labelX - bytesX - cw));
 
         if (r.label.size() > 0) {
-            QFont f = font_;
-            f.setBold(r.is_function);
-            p.setFont(f);
+            if (r.is_function) p.setFont(labelFont);
             p.setPen(r.is_function ? th.label : th.link);
-            const QString lab = fm.elidedText(qstr(r.label), Qt::ElideRight, (kLabelChars - 1) * cw);
+            const QString lab = fm.elidedText(qstr(r.label), Qt::ElideRight, (labelChars - 1) * cw);
             p.drawText(labelX, ty, lab + QLatin1Char(':'));
-            p.setFont(font_);
+            if (r.is_function) p.setFont(font_);
         }
 
         p.setPen(r.kind == 0 ? th.token(Mnemonic) : th.dim);
-        p.drawText(mnemX, ty, qstr(r.mnemonic));
+        const bool labelled = r.label.size() > 0;
+        const int rowMnemonicX = labelled ? mnemX : labelX;
+        p.drawText(rowMnemonicX, ty, qstr(r.mnemonic));
 
-        int x = opsX;
+        int x = labelled ? opsX : rowMnemonicX + kMnemonicChars * cw;
         for (const TokenDto &t : r.tokens) {
             if (x > viewport()->width()) break; // nothing more is visible
             const QString text = qstr(t.text);
             const int w = fm.horizontalAdvance(text);
             const bool linked = t.has_target;
-            QFont f = font_;
+            bool hot = false;
             if (linked) {
                 const QRect rect(x, y, w, lh);
-                const bool hot = hover_ >= 0 && static_cast<size_t>(hover_) == hits_.size();
-                f.setUnderline(hot);
+                hot = hover_ >= 0 && static_cast<size_t>(hover_) == hits_.size();
                 hits_.push_back({rect, t.target});
                 p.setPen(th.link);
             } else {
                 p.setPen(th.token(t.kind));
             }
-            p.setFont(f);
+            if (hot) p.setFont(hoverFont);
             p.drawText(x, ty, text);
+            if (hot) p.setFont(font_);
             x += w;
         }
-        p.setFont(font_);
         if (r.comment.size() > 0) {
             p.setPen(th.token(Comment));
             p.drawText(x + 2 * cw, ty, QStringLiteral("; ") + qstr(r.comment));
@@ -394,8 +431,6 @@ void ListingView::keyPressEvent(QKeyEvent *e) {
         goTo(s_->offsetToAddress(total_ > 0 ? total_ - 1 : 0));
         break;
     }
-    case Qt::Key_Return:
-    case Qt::Key_Enter: followCursor(); break;
     default: QAbstractScrollArea::keyPressEvent(e); return;
     }
     e->accept();
@@ -497,12 +532,15 @@ void ListingView::endEdit(bool apply) {
     editor_->hide();
     setFocus();
     if (!apply) return;
-    const QString err = editMode_ == EditMode::Rename ? s_->rename(editAddr_, text)
-                                                       : s_->setComment(editAddr_, text);
-    if (!err.isEmpty()) emit message(err);
+    if (editMode_ == EditMode::Rename) s_->queueRename(editAddr_, text);
+    else s_->queueComment(editAddr_, text);
 }
 
 bool ListingView::eventFilter(QObject *obj, QEvent *ev) {
+    if (obj == verticalScrollBar() && ev->type() == QEvent::Wheel) {
+        wheelEvent(static_cast<QWheelEvent *>(ev));
+        return true;
+    }
     if (obj == edit_) {
         if (ev->type() == QEvent::KeyPress &&
             static_cast<QKeyEvent *>(ev)->key() == Qt::Key_Escape) {

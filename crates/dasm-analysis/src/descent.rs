@@ -26,8 +26,6 @@ use crate::common::{fetch, got_import_noreturn, in_user_data, noreturn_at};
 const MAX_FUNCTION_INSNS: usize = 1_000_000;
 /// Cancellation is checked every this many instructions.
 const CANCEL_STRIDE: usize = 256;
-/// Upper bound on gap-filling rounds per function.
-const MAX_GAP_ROUNDS: usize = 4096;
 
 /// Which functions end a jump chain as tail-call targets.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +47,7 @@ pub(crate) struct Descent {
     /// Callees whose "returns" status the result depends on, with the
     /// status that was observed.
     pub(crate) deps: Vec<(Address, bool)>,
+    pub(crate) steps: usize,
 }
 
 /// True if a call/jump to `t` can be a function: executable, decodable,
@@ -68,6 +67,36 @@ pub(crate) fn descend(
     extent: Option<u64>,
     cancel: &CancelToken,
 ) -> Result<Descent, Error> {
+    let mut retries = SwitchRetries::default();
+    loop {
+        let (result, rejected) =
+            descend_once(snap, entry, source, tail, extent, cancel, &mut retries)?;
+        if rejected.is_empty() {
+            return Ok(result);
+        }
+        // Later-decoded paths can enter a dispatch without taking its guard.
+        // Re-run without those guesses so their blocks, calls and return
+        // evidence cannot survive as reachable code.
+        retries.excluded.extend(rejected);
+        cancel.check()?;
+    }
+}
+
+#[derive(Default)]
+struct SwitchRetries {
+    excluded: BTreeSet<Address>,
+    steps: usize,
+}
+
+fn descend_once(
+    snap: &Snapshot,
+    entry: Address,
+    source: FunctionSource,
+    tail: TailSet,
+    extent: Option<u64>,
+    cancel: &CancelToken,
+    retries: &mut SwitchRetries,
+) -> Result<(Descent, Vec<Address>), Error> {
     let results = snap.analysis();
     let program = snap.program();
     let is_tail = |t: Address| {
@@ -86,6 +115,9 @@ pub(crate) fn descend(
     let mut insns: BTreeMap<Address, DecodedInsn> = BTreeMap::new();
     let mut leaders: BTreeSet<Address> = BTreeSet::from([entry]);
     let mut tails: BTreeSet<Address> = BTreeSet::new();
+    let mut switches = BTreeMap::new();
+    let mut switch_windows: BTreeMap<Address, Vec<Address>> = BTreeMap::new();
+    let mut branch_targets = BTreeSet::from([entry]);
     // Instruction that falls straight into another function's entry.
     let mut fall_out: BTreeMap<Address, Address> = BTreeMap::new();
     let mut prev: Option<Address> = None;
@@ -93,21 +125,26 @@ pub(crate) fn descend(
     let mut calls: BTreeSet<Address> = BTreeSet::new();
     let mut deps: BTreeMap<Address, bool> = BTreeMap::new();
     let mut returns = false;
-    let mut steps = 0usize;
+    let mut reachable_returns = None;
+    let mut blocked_calls = BTreeSet::new();
     // Roots started at uncovered gaps inside the function's declared range.
     let mut gap_roots: BTreeSet<Address> = BTreeSet::new();
     let range_end = extent.and_then(|n| entry.checked_add(n));
-    let mut rounds = 0usize;
-
-    'rounds: loop {
+    let mut boundaries = BTreeSet::new();
+    loop {
         while let Some(mut pc) = work.pop() {
             prev = None;
             loop {
                 if insns.contains_key(&pc) {
                     break;
                 }
-                steps += 1;
-                if steps % CANCEL_STRIDE == 0 {
+                if retries.steps >= MAX_FUNCTION_INSNS {
+                    return Err(Error::InvalidOperation(format!(
+                        "function at {entry} exceeded its instruction budget"
+                    )));
+                }
+                retries.steps += 1;
+                if retries.steps % CANCEL_STRIDE == 0 {
                     cancel.check()?;
                 }
                 if pc != entry && is_tail(pc) {
@@ -122,7 +159,7 @@ pub(crate) fn descend(
                     }
                     break;
                 }
-                if steps > MAX_FUNCTION_INSNS || in_user_data(snap, pc) {
+                if in_user_data(snap, pc) {
                     break;
                 }
                 let Some(d) = fetch(snap, pc) else {
@@ -130,6 +167,25 @@ pub(crate) fn descend(
                 };
                 insns.insert(pc, d);
                 let next = d.next_address();
+                if let Some(boundary) =
+                    next.filter(|&a| pc >= entry && range_end.is_some_and(|end| a < end))
+                {
+                    boundaries.insert(boundary);
+                }
+                match d.flow {
+                    Flow::Jump {
+                        target: Target::Direct(target),
+                    }
+                    | Flow::ConditionalJump {
+                        target: Target::Direct(target),
+                    }
+                    | Flow::Call {
+                        target: Target::Direct(target),
+                    } => {
+                        branch_targets.insert(target);
+                    }
+                    _ => {}
+                }
                 let mut blocked = false;
                 match d.flow {
                     Flow::Call {
@@ -171,9 +227,54 @@ pub(crate) fn descend(
                     Flow::Jump {
                         target: Target::Indirect,
                     } => {
-                        // A PLT-style stub returns unless the import is noreturn;
-                        // an unresolved indirect jump is assumed to return.
-                        returns |= got_import_noreturn(program, &d) != Some(true);
+                        let mut window = Vec::with_capacity(7);
+                        let mut next = d.next_address();
+                        for (&address, insn) in insns.range(..=pc).rev().take(7) {
+                            if insn.next_address() != next {
+                                break;
+                            }
+                            window.push(address);
+                            next = Some(address);
+                        }
+                        window.reverse();
+                        let targets = (!retries.excluded.contains(&pc))
+                            .then(|| {
+                                [3, 4, 6, 7].into_iter().find_map(|count| {
+                                    let suffix = window.get(window.len().checked_sub(count)?..)?;
+                                    // Skip known entries into the middle of the guard or dispatch.
+                                    if suffix
+                                        .iter()
+                                        .enumerate()
+                                        .any(|(i, a)| i != 0 && i != 2 && leaders.contains(a))
+                                    {
+                                        return None;
+                                    }
+                                    let targets =
+                                        snap.arch().jump_table_targets(snap.memory(), suffix);
+                                    (!targets.is_empty()
+                                        && targets.iter().all(|t| {
+                                            *t != pc
+                                                && !is_tail(*t)
+                                                && !in_user_data(snap, *t)
+                                                && range_end
+                                                    .is_none_or(|end| entry <= *t && *t < end)
+                                        }))
+                                    .then_some((suffix, targets))
+                                })
+                            })
+                            .flatten();
+                        if let Some((suffix, targets)) = targets {
+                            if let Some(interior) = suffix.get(1..) {
+                                switch_windows.insert(pc, interior.to_vec());
+                            }
+                            branch_targets.extend(targets.iter().copied());
+                            leaders.extend(targets.iter().copied());
+                            work.extend(targets.iter().copied());
+                            switches.insert(pc, targets);
+                        } else {
+                            // A PLT stub returns unless its import is noreturn.
+                            returns |= got_import_noreturn(program, &d) != Some(true);
+                        }
                     }
                     Flow::ConditionalJump {
                         target: Target::Direct(t),
@@ -187,6 +288,7 @@ pub(crate) fn descend(
                     _ => {}
                 }
                 if blocked {
+                    blocked_calls.insert(pc);
                     break;
                 }
                 let Some(next) = next else {
@@ -208,32 +310,19 @@ pub(crate) fn descend(
         // cold paths after a noreturn call) is part of the function. Decoding
         // resumes only where an already decoded instruction ends, so the
         // instruction boundaries stay in sync.
-        rounds += 1;
-        let Some(end) = range_end else {
-            break 'rounds;
-        };
-        if rounds > MAX_GAP_ROUNDS {
-            break 'rounds;
-        }
-        let mut cursor = entry;
-        let mut roots: Vec<Address> = Vec::new();
-        for (a, d) in insns.range(entry..end) {
-            if *a > cursor && !insns.contains_key(&cursor) && cursor_is_boundary(&insns, cursor) {
-                roots.push(cursor);
-            }
-            cursor = d.next_address().unwrap_or(end).max(cursor);
-        }
-        if cursor < end && cursor_is_boundary(&insns, cursor) {
-            roots.push(cursor);
-        }
-        roots.retain(|r| {
-            !insns.contains_key(r)
-                && !is_tail(*r)
-                && !in_user_data(snap, *r)
-                && fetch(snap, *r).is_some()
-        });
+        reachable_returns.get_or_insert(returns);
+        let roots: Vec<_> = std::mem::take(&mut boundaries)
+            .into_iter()
+            .filter(|r| {
+                !insns.contains_key(r)
+                    && cursor_is_boundary(&insns, *r)
+                    && !is_tail(*r)
+                    && !in_user_data(snap, *r)
+                    && fetch(snap, *r).is_some()
+            })
+            .collect();
         if roots.is_empty() {
-            break 'rounds;
+            break;
         }
         for r in roots {
             gap_roots.insert(r);
@@ -243,7 +332,24 @@ pub(crate) fn descend(
     }
     let _ = prev;
 
-    let blocks = build_blocks(&insns, &leaders, &tails, &fall_out, &gap_roots);
+    let rejected = switch_windows
+        .into_iter()
+        .filter_map(|(site, interior)| {
+            interior
+                .iter()
+                .any(|address| branch_targets.contains(address))
+                .then_some(site)
+        })
+        .collect();
+    let blocks = build_blocks(
+        &insns,
+        &leaders,
+        &tails,
+        &fall_out,
+        &gap_roots,
+        &blocked_calls,
+        &switches,
+    );
     let thunk = insns.len() == 1 && insns.values().all(|d| matches!(d.flow, Flow::Jump { .. }));
     let plt = matches!(source, FunctionSource::Hint(FunctionHintSource::Plt))
         || program
@@ -253,18 +359,22 @@ pub(crate) fn descend(
         entry,
         blocks,
         flags: FunctionFlags {
-            noreturn: !returns,
+            noreturn: !reachable_returns.unwrap_or(returns),
             thunk,
             plt,
             library: false,
         },
         source,
     };
-    Ok(Descent {
-        function,
-        calls: calls.into_iter().collect(),
-        deps: deps.into_iter().collect(),
-    })
+    Ok((
+        Descent {
+            function,
+            calls: calls.into_iter().collect(),
+            deps: deps.into_iter().collect(),
+            steps: retries.steps,
+        },
+        rejected,
+    ))
 }
 
 /// Splits decoded instructions into basic blocks at leaders and gaps.
@@ -274,6 +384,8 @@ fn build_blocks(
     tails: &BTreeSet<Address>,
     fall_out: &BTreeMap<Address, Address>,
     gap_roots: &BTreeSet<Address>,
+    blocked_calls: &BTreeSet<Address>,
+    switches: &BTreeMap<Address, Vec<Address>>,
 ) -> Vec<BasicBlock> {
     let mut blocks = Vec::new();
     let mut cur: Vec<DecodedInsn> = Vec::new();
@@ -284,6 +396,20 @@ fn build_blocks(
             };
             let mut succ = Vec::new();
             match last.flow {
+                Flow::Jump {
+                    target: Target::Indirect,
+                } if switches.contains_key(&last.address) => {
+                    succ.extend(
+                        switches
+                            .get(&last.address)
+                            .into_iter()
+                            .flatten()
+                            .map(|&target| Edge {
+                                target: Target::Direct(target),
+                                kind: EdgeKind::Switch,
+                            }),
+                    );
+                }
                 Flow::Jump { target } => succ.push(Edge {
                     target,
                     kind: if tails.contains(&last.address) {
@@ -327,7 +453,7 @@ fn build_blocks(
             flush(&mut cur, &mut blocks, next);
         }
         cur.push(*d);
-        if d.flow.ends_block() {
+        if d.flow.ends_block() || blocked_calls.contains(addr) {
             flush(&mut cur, &mut blocks, None);
         }
     }

@@ -3,8 +3,8 @@
 
 use dasm_core::pass::passes;
 use dasm_core::{
-    Address, AddressRange, AnalysisDelta, AnalysisPass, ChangeKind, Error, Flow, Granularity,
-    PassContext, PassId, PassScope, Snapshot, Target, Xref, XrefKind, XrefOwner,
+    Address, AddressRange, AnalysisDelta, AnalysisPass, ChangeKind, EdgeKind, Error, Flow,
+    Granularity, PassContext, PassId, PassScope, Snapshot, Target, Xref, XrefKind, XrefOwner,
 };
 
 use crate::stage::{Stage, StageOutput};
@@ -43,6 +43,26 @@ fn function_xrefs(
     let mut out = Vec::new();
     let mut n = 0usize;
     for b in &f.blocks {
+        let mut switch_targets = b
+            .successors
+            .iter()
+            .filter_map(|edge| match edge {
+                dasm_core::Edge {
+                    kind: EdgeKind::Switch,
+                    target: Target::Direct(to),
+                } => Some(*to),
+                _ => None,
+            })
+            .peekable();
+        if switch_targets.peek().is_some()
+            && let Some(from) = b.insn_addresses().last()
+        {
+            out.extend(switch_targets.map(|to| Xref {
+                from,
+                to,
+                kind: XrefKind::Jump,
+            }));
+        }
         for addr in b.insn_addresses() {
             n += 1;
             if n % 256 == 0 {

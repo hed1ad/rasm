@@ -125,6 +125,8 @@ pub fn run(data: &[u8]) {
             ),
         }
     }
+    // Empty regions map no addresses and cannot overlap another region.
+    model.regions.retain(|region| region.start < region.end);
     let overlapping = model.regions.iter().enumerate().any(|(i, a)| {
         model
             .regions
@@ -133,18 +135,9 @@ pub fn run(data: &[u8]) {
             .any(|b| a.start < b.end && b.start < a.end)
     });
     let map = match MemoryMap::new(regions) {
-        Ok(m) => {
-            if overlapping {
-                // Known root cause: an empty region hides its neighbours from
-                // the pairwise overlap check in `MemoryMap::new`.
-                let id = if model.regions.iter().any(|r| r.start == r.end) {
-                    "SEC-CORE-06"
-                } else {
-                    "MEM-03"
-                };
-                crate::report::violation(id, format_args!("overlapping regions accepted"));
-            }
-            m
+        Ok(map) => {
+            check!(!overlapping, "MEM-03", "overlapping regions accepted");
+            map
         }
         Err(_) => {
             check!(overlapping, "MEM-03", "non-overlapping regions rejected");

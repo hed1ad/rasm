@@ -65,6 +65,7 @@ impl Stage for NoReturnPass {
     fn run_stage(&self, ctx: &PassContext<'_>, _scope: PassScope) -> Result<StageOutput, Error> {
         let snap = ctx.snapshot;
         let mut delta = AnalysisDelta::default();
+        let mut descent_steps = 0;
         for f in snap.analysis().functions() {
             if !needs_tail_resolution(snap, f) {
                 continue;
@@ -78,6 +79,8 @@ impl Stage for NoReturnPass {
                 self.sizes.get(snap, f.entry),
                 ctx.cancel,
             )?;
+            descent_steps += d.steps;
+            crate::scheduler::check_descent_budget(descent_steps)?;
             let mut new = d.function;
             new.flags = f.flags;
             if new != **f {
@@ -86,6 +89,7 @@ impl Stage for NoReturnPass {
         }
         Ok(StageOutput {
             delta,
+            descent_steps,
             ..StageOutput::default()
         })
     }

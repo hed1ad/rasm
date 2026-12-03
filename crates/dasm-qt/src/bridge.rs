@@ -147,11 +147,13 @@ pub mod qobject {
         fn open_path(self: Pin<&mut SessionObject>, path: &QString);
 
         /// Diagnostics for tests: like `openMock` but the build takes `delay_ms`.
+        #[cfg(feature = "test_hooks")]
         #[qinvokable]
         #[cxx_name = "diagOpenMockDelayed"]
         fn diag_open_mock_delayed(self: Pin<&mut SessionObject>, delay_ms: u64);
 
         /// Opens the synthetic program (`--mock`).
+        #[cfg(feature = "test_hooks")]
         #[qinvokable]
         #[cxx_name = "openMock"]
         fn open_mock(self: Pin<&mut SessionObject>);
@@ -162,20 +164,36 @@ pub mod qobject {
 
         /// Renames the item at `addr`; an empty name resets it. Returns an
         /// error message, empty on success.
+        #[cfg(feature = "test_hooks")]
         #[qinvokable]
         fn rename(self: &SessionObject, addr: u64, name: &QString) -> QString;
 
         /// Sets (or with empty text removes) the comment at `addr`.
+        #[cfg(feature = "test_hooks")]
         #[qinvokable]
         #[cxx_name = "setComment"]
         fn set_comment(self: &SessionObject, addr: u64, text: &QString) -> QString;
 
         /// Global undo. Returns an error message, empty on success.
+        #[cfg(feature = "test_hooks")]
         #[qinvokable]
         fn undo(self: &SessionObject) -> QString;
 
+        #[cfg(feature = "test_hooks")]
         #[qinvokable]
         fn redo(self: &SessionObject) -> QString;
+
+        #[qinvokable]
+        #[cxx_name = "queueRename"]
+        fn queue_rename(self: Pin<&mut SessionObject>, addr: u64, name: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "queueComment"]
+        fn queue_comment(self: Pin<&mut SessionObject>, addr: u64, text: &QString);
+
+        #[qinvokable]
+        #[cxx_name = "queueUndo"]
+        fn queue_undo(self: Pin<&mut SessionObject>, redo: bool);
 
         /// Tells the scheduler what the user looks at.
         #[qinvokable]
@@ -244,6 +262,7 @@ pub mod qobject {
         /// Diagnostics for tests: publishes `per_thread` snapshots from each of
         /// `threads` background threads (optionally waiting for them) and
         /// returns the generation seen right after starting/finishing.
+        #[cfg(feature = "test_hooks")]
         #[qinvokable]
         #[cxx_name = "diagPublish"]
         fn diag_publish(self: &SessionObject, threads: i32, per_thread: i32, wait: bool) -> u64;
@@ -257,13 +276,39 @@ pub mod qobject {
     impl cxx_qt::Threading for SessionObject {}
 }
 
+type EditTask = Box<dyn FnOnce() + Send>;
+
+struct EditQueue {
+    sender: std::sync::mpsc::Sender<EditTask>,
+    worker: std::thread::JoinHandle<()>,
+}
+
+impl EditQueue {
+    fn new() -> Self {
+        let (sender, receiver) = std::sync::mpsc::channel::<EditTask>();
+        let worker = std::thread::spawn(move || {
+            for task in receiver {
+                task();
+            }
+        });
+        Self { sender, worker }
+    }
+
+    fn finish(self) {
+        drop(self.sender);
+        let _ = self.worker.join();
+    }
+}
+
 /// State behind the `SessionObject` QObject.
 #[derive(Default)]
 pub struct SessionObjectRust {
     session: Option<Arc<Session>>,
     subscription: Option<SubscriptionId>,
+    edits: Option<EditQueue>,
     /// Number of the latest open request; only that one may install.
     open_seq: Arc<AtomicU64>,
+    opening: bool,
 }
 
 impl SessionObjectRust {
@@ -275,7 +320,10 @@ impl SessionObjectRust {
             old.hub().unsubscribe(old_id);
         }
         self.subscription = Some(session.hub().subscribe(listener));
-        self.session = Some(session);
+        if let Some(old) = self.session.replace(session) {
+            let queue = self.edits.get_or_insert_with(EditQueue::new);
+            let _ = queue.sender.send(Box::new(move || drop(old)));
+        }
     }
 }
 
@@ -283,6 +331,11 @@ impl Drop for SessionObjectRust {
     fn drop(&mut self) {
         if let (Some(session), Some(id)) = (&self.session, self.subscription.take()) {
             session.hub().unsubscribe(id);
+        }
+        if let Some(queue) = self.edits.take() {
+            let session = self.session.take();
+            let _ = queue.sender.send(Box::new(move || drop(session)));
+            queue.finish();
         }
     }
 }
@@ -328,22 +381,39 @@ fn qs(s: &str) -> QString {
     QString::from(s)
 }
 
+#[cfg(feature = "test_hooks")]
 fn err_text(e: &dyn std::fmt::Display) -> QString {
     QString::from(&e.to_string())
 }
 
 impl qobject::SessionObject {
-    fn start_open(self: Pin<&mut Self>, source: open::Source) {
+    fn start_open(mut self: Pin<&mut Self>, source: open::Source) {
         let thread = self.qt_thread();
         // The last *requested* open wins, not the last one to finish.
         let seq_counter = Arc::clone(&self.rust().open_seq);
         let seq = seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let mut state = self.as_mut().rust_mut();
+        state.opening = true;
+        let (ready, barrier) = std::sync::mpsc::channel();
+        if let Some(edits) = &state.edits {
+            let _ = edits.sender.send(Box::new(move || {
+                let _ = ready.send(());
+            }));
+        } else {
+            let _ = ready.send(());
+        }
         std::thread::spawn(move || {
+            // Drain accepted writes before reading the destination journal.
+            let _ = barrier.recv();
+            if !is_latest(&seq_counter, seq) {
+                return;
+            }
             let built = open::build_session(&source);
             let _ = thread.queue(move |mut obj| {
                 if !is_latest(&obj.rust().open_seq, seq) {
                     return; // superseded by a newer request: drop the result
                 }
+                obj.as_mut().rust_mut().opening = false;
                 match built {
                     Ok(session) => obj.as_mut().install(session),
                     Err(message) => obj.error_occurred(&QString::from(&message)),
@@ -365,10 +435,12 @@ impl qobject::SessionObject {
         self.start_open(open::Source::Path(path.to_string()));
     }
 
+    #[cfg(feature = "test_hooks")]
     pub fn diag_open_mock_delayed(self: Pin<&mut Self>, delay_ms: u64) {
         self.start_open(open::Source::MockDelayed(delay_ms));
     }
 
+    #[cfg(feature = "test_hooks")]
     pub fn open_mock(self: Pin<&mut Self>) {
         self.start_open(open::Source::Mock);
     }
@@ -384,6 +456,81 @@ impl qobject::SessionObject {
         }
     }
 
+    fn queue_edit(
+        mut self: Pin<&mut Self>,
+        edit: impl FnOnce(&Session) -> Result<(), dasm_core::Error> + Send + 'static,
+    ) {
+        if self.rust().opening {
+            self.error_occurred(&qs("wait for the project to open before editing"));
+            return;
+        }
+        let Some(session) = self.rust().session.clone() else {
+            self.error_occurred(&qs("no file is open"));
+            return;
+        };
+        let thread = self.qt_thread();
+        let task = Box::new(move || {
+            if let Err(error) = edit(&session) {
+                let message = error.to_string();
+                let _ = thread.queue(move |obj| {
+                    if obj
+                        .rust()
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| Arc::ptr_eq(s, &session))
+                    {
+                        obj.error_occurred(&qs(&message));
+                    }
+                });
+            }
+        });
+        let mut state = self.as_mut().rust_mut();
+        let queue = state.edits.get_or_insert_with(EditQueue::new);
+        if queue.sender.send(task).is_err() {
+            self.error_occurred(&qs("could not queue edit"));
+        }
+    }
+
+    pub fn queue_rename(self: Pin<&mut Self>, addr: u64, name: &QString) {
+        let name = name.to_string().trim().to_owned();
+        self.queue_edit(move |s| {
+            s.apply(
+                Operation::Rename {
+                    address: Address(addr),
+                    name: (!name.is_empty()).then_some(name),
+                },
+                OpSource::Ui,
+            )
+            .map(|_| ())
+        });
+    }
+
+    pub fn queue_comment(self: Pin<&mut Self>, addr: u64, text: &QString) {
+        let text = text.to_string();
+        self.queue_edit(move |s| {
+            s.apply(
+                Operation::Comment {
+                    address: Address(addr),
+                    text: (!text.is_empty()).then_some(text),
+                },
+                OpSource::Ui,
+            )
+            .map(|_| ())
+        });
+    }
+
+    pub fn queue_undo(self: Pin<&mut Self>, redo: bool) {
+        self.queue_edit(move |s| {
+            if redo {
+                s.redo(UndoScope::Global)
+            } else {
+                s.undo(UndoScope::Global)
+            }
+            .map(|_| ())
+        });
+    }
+
+    #[cfg(feature = "test_hooks")]
     fn apply(&self, op: Operation) -> QString {
         self.with_session(qs("no file is open"), |s| match s.apply(op, OpSource::Ui) {
             Ok(_) => QString::default(),
@@ -391,6 +538,7 @@ impl qobject::SessionObject {
         })
     }
 
+    #[cfg(feature = "test_hooks")]
     pub fn rename(&self, addr: u64, name: &QString) -> QString {
         let name = name.to_string();
         let name = name.trim();
@@ -400,6 +548,7 @@ impl qobject::SessionObject {
         })
     }
 
+    #[cfg(feature = "test_hooks")]
     pub fn set_comment(&self, addr: u64, text: &QString) -> QString {
         let text = text.to_string();
         self.apply(Operation::Comment {
@@ -408,6 +557,7 @@ impl qobject::SessionObject {
         })
     }
 
+    #[cfg(feature = "test_hooks")]
     pub fn undo(&self) -> QString {
         self.with_session(qs("no file is open"), |s| match s.undo(UndoScope::Global) {
             Ok(_) => QString::default(),
@@ -415,6 +565,7 @@ impl qobject::SessionObject {
         })
     }
 
+    #[cfg(feature = "test_hooks")]
     pub fn redo(&self) -> QString {
         self.with_session(qs("no file is open"), |s| match s.redo(UndoScope::Global) {
             Ok(_) => QString::default(),
@@ -505,6 +656,7 @@ impl qobject::SessionObject {
         })
     }
 
+    #[cfg(feature = "test_hooks")]
     pub fn diag_publish(&self, threads: i32, per_thread: i32, wait: bool) -> u64 {
         self.with_session(0, |s| {
             let hub = Arc::clone(s.hub());

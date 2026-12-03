@@ -59,7 +59,6 @@ signals:
     // The user asked to navigate; the caller records history and calls goTo.
     void jumpRequested(quint64 target);
     void cursorMoved(quint64 addr);
-    void message(const QString &text);
 
 protected:
     void paintEvent(QPaintEvent *) override;
@@ -90,6 +89,7 @@ private:
     void scheduleFocusReport();
     void beginEdit(EditMode mode);
     void endEdit(bool apply);
+    int listingColumnBudget(int charWidth) const;
     int labelColumnX() const;
 
     SessionObject *s_;
@@ -102,6 +102,7 @@ private:
     rust::Vec<RowDto> rows_;
     bool rowsValid_ = false;
     quint64 rowsTop_ = 0;
+    quint64 rowsGeneration_ = 0;
     int rowsWanted_ = 0;
 
     std::vector<Hit> hits_;

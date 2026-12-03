@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 /// Findings filed and not yet fixed. Remove an id when its fix lands: the
 /// reproducer in `regressions/` must then pass.
-pub const KNOWN: &[&str] = &["SEC-CORE-04", "SEC-CORE-06"];
+pub const KNOWN: &[&str] = &[];
 
 fn ignore_known() -> bool {
     static FLAG: OnceLock<bool> = OnceLock::new();

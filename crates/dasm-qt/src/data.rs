@@ -144,7 +144,9 @@ fn row_for(snap: &Snapshot, item: &ListingItem) -> RowDto {
             let text = snap
                 .analysis()
                 .string_at(addr)
-                .map_or_else(String::new, |s| clip(&s.value));
+                .map_or_else(String::new, |s| {
+                    clip(&dasm_core::sanitize_for_display(&s.value))
+                });
             row.tokens = vec![token(TokenKind::String, format!("{text:?}"))];
         }
         ItemKind::Data(ty) => {
@@ -258,7 +260,7 @@ pub(crate) fn strings(snap: &Snapshot) -> Vec<StringDto> {
         .strings()
         .map(|s| StringDto {
             addr: s.address.get(),
-            value: clip(&s.value),
+            value: clip(&dasm_core::sanitize_for_display(&s.value)),
             byte_len: s.byte_len,
             encoding: format!("{:?}", s.encoding).to_lowercase(),
         })
@@ -271,9 +273,13 @@ pub(crate) fn imports(snap: &Snapshot) -> Vec<ImportDto> {
         .imports
         .iter()
         .map(|i| ImportDto {
-            name: clip(&i.name),
-            library: clip(i.library.as_deref().unwrap_or_default()),
-            version: clip(i.version.as_deref().unwrap_or_default()),
+            name: clip(&dasm_core::sanitize_for_display(&i.name)),
+            library: clip(&dasm_core::sanitize_for_display(
+                i.library.as_deref().unwrap_or_default(),
+            )),
+            version: clip(&dasm_core::sanitize_for_display(
+                i.version.as_deref().unwrap_or_default(),
+            )),
             has_plt: i.plt.is_some(),
             plt: i.plt.map_or(0, Address::get),
             got: i.got.map_or(0, Address::get),
@@ -292,16 +298,26 @@ fn describe(op: &Operation) -> String {
             None => format!("Remove comment at {address}"),
         },
         Operation::Batch { ops } => format!("Batch of {} operations", ops.len()),
-        other => {
-            let mut s = format!("{other:?}");
-            // Cut on a character boundary: the text may be non-ASCII.
-            let mut cut = s.len().min(80);
-            while !s.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            s.truncate(cut);
-            s
+        Operation::SetType { address, ty } => match ty {
+            Some(_) => format!("Set type at {address}"),
+            None => format!("Reset type at {address}"),
+        },
+        Operation::DefineCode { address } => format!("Define code at {address}"),
+        Operation::DefineData { address, .. } => format!("Define data at {address}"),
+        Operation::Undefine { address } => format!("Remove definition at {address}"),
+        Operation::CreateFunction { address } => format!("Create function at {address}"),
+        Operation::DeleteFunction { address } => format!("Delete function at {address}"),
+        Operation::ResetFunction { address } => format!("Reset function at {address}"),
+        Operation::PatchBytes { address, bytes } => {
+            format!("Patch {} bytes at {address}", bytes.len())
         }
+        Operation::Bookmark { address, note } => match note {
+            Some(_) => format!("Bookmark {address}"),
+            None => format!("Remove bookmark at {address}"),
+        },
+        Operation::AddTag { address, tag } => format!("Add tag {tag} at {address}"),
+        Operation::RemoveTag { address, tag } => format!("Remove tag {tag} at {address}"),
+        _ => "Edit project".into(),
     }
 }
 
@@ -311,7 +327,7 @@ pub(crate) fn history(entries: &[JournalEntry]) -> Vec<HistoryDto> {
         .iter()
         .map(|e| HistoryDto {
             seq: e.seq,
-            text: describe(&e.op),
+            text: clip(&dasm_core::sanitize_for_display(&describe(&e.op))),
             undone: !matches!(e.state, dasm_core::EntryState::Active),
         })
         .collect()

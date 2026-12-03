@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "dasm-analysis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crossbeam-channel",
  "dasm-core",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "dasm-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "dasm-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "imbl",
@@ -519,7 +519,7 @@ dependencies = [
 
 [[package]]
 name = "dasm-db"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dasm-core",
  "rusqlite",
@@ -530,7 +530,7 @@ dependencies = [
 
 [[package]]
 name = "dasm-elf"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dasm-core",
  "gimli",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "dasm-qt"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cxx",
  "cxx-qt",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "dasm-tests"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dasm-core",
  "serde",
@@ -563,7 +563,7 @@ dependencies = [
 
 [[package]]
 name = "dasm-x86"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dasm-core",
  "iced-x86",

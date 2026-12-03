@@ -1,7 +1,6 @@
 // dasm-gui entry point. The Qt event loop belongs to C++ (ADR 0005).
 //
-//   dasm-gui [--mock] [FILE]
-//   dasm-gui --mock --screenshot out.png [--palette TEXT]   (offscreen use)
+//   dasm-gui [FILE]
 
 #include <QApplication>
 #include <QCommandLineParser>
@@ -19,23 +18,29 @@ int main(int argc, char **argv) {
     QCommandLineParser parser;
     parser.setApplicationDescription(QStringLiteral("dasm disassembler"));
     parser.addHelpOption();
+#ifdef DASM_TEST_HOOKS
     parser.addOption({QStringLiteral("mock"), QStringLiteral("Open the synthetic program instead of a file.")});
     parser.addOption({QStringLiteral("screenshot"), QStringLiteral("Save a screenshot of the window and exit."),
                       QStringLiteral("png")});
     parser.addOption({QStringLiteral("palette"), QStringLiteral("With --screenshot: open the palette with this text."),
                       QStringLiteral("text")});
+#endif
     parser.addPositionalArgument(QStringLiteral("file"), QStringLiteral("Binary to open."));
     parser.process(app);
 
     dasm::MainWindow win;
     win.show();
 
+#ifdef DASM_TEST_HOOKS
     if (parser.isSet(QStringLiteral("mock"))) {
         win.openMock();
-    } else if (!parser.positionalArguments().isEmpty()) {
+    } else
+#endif
+    if (!parser.positionalArguments().isEmpty()) {
         win.openFile(parser.positionalArguments().first());
     }
 
+#ifdef DASM_TEST_HOOKS
     if (parser.isSet(QStringLiteral("screenshot"))) {
         const QString out = parser.value(QStringLiteral("screenshot"));
         const QString pal = parser.value(QStringLiteral("palette"));
@@ -50,5 +55,6 @@ int main(int argc, char **argv) {
         });
         QTimer::singleShot(15000, &app, [] { QApplication::exit(2); });
     }
+#endif
     return app.exec();
 }

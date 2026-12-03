@@ -31,6 +31,37 @@ pub const MAX_SEQ: u64 = i64::MAX as u64;
 /// the count before loading ([`crate::ProjectStore::load_journal`]).
 pub const MAX_JOURNAL_ENTRIES: usize = 1 << 22;
 
+/// Maximum total JSON bytes of operations, inverses, and metadata in a journal.
+pub const MAX_JOURNAL_BYTES: u64 = 256 << 20;
+
+fn json_bytes(value: &impl Serialize) -> Result<u64, Error> {
+    struct Size(u64);
+    impl std::io::Write for Size {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += data.len() as u64;
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut size = Size(0);
+    serde_json::to_writer(&mut size, value)
+        .map_err(|e| Error::Store(format!("cannot encode journal entry: {e}")))?;
+    Ok(size.0)
+}
+
+fn check_journal_bytes(bytes: u64) -> Result<u64, Error> {
+    if bytes > MAX_JOURNAL_BYTES {
+        return Err(Error::Store(format!(
+            "journal exceeds {MAX_JOURNAL_BYTES} bytes"
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Who issued an operation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "snake_case")]
@@ -198,6 +229,7 @@ pub struct Journal {
     active: OrdSet<u64>,
     /// The same set, per function scope.
     scoped_active: OrdMap<Address, OrdSet<u64>>,
+    encoded_bytes: u64,
     limits: JournalLimits,
     user: UserState,
 }
@@ -285,6 +317,12 @@ impl Journal {
                 })?;
                 j.mark_active(e.seq, e.scope);
             }
+            j.encoded_bytes = check_journal_bytes(
+                j.encoded_bytes
+                    + json_bytes(&e.op)?
+                    + json_bytes(&e.inverse)?
+                    + json_bytes(&e.meta)?,
+            )?;
             j.entries.push_back(e);
         }
         let undone: Vec<(u64, Option<Address>)> = j
@@ -339,6 +377,13 @@ impl Journal {
         self.index_of(seq).and_then(|i| self.entries.get(i))
     }
 
+    pub(crate) fn has_active_after(&self, seq: u64) -> bool {
+        self.active
+            .iter()
+            .next_back()
+            .is_some_and(|last| *last > seq)
+    }
+
     /// Next sequence number.
     #[must_use]
     pub fn next_seq(&self) -> u64 {
@@ -360,7 +405,11 @@ impl Journal {
         meta.validate()?;
         let op = op.validated()?;
         let (user, inverse) = self.applied(&op)?;
+        let encoded_bytes = check_journal_bytes(
+            self.encoded_bytes + json_bytes(&op)? + json_bytes(&inverse)? + json_bytes(&meta)?,
+        )?;
         self.user = user;
+        self.encoded_bytes = encoded_bytes;
         let mut events = Vec::new();
         self.scoped_redo = OrdMap::new();
         for seq in std::mem::take(&mut self.redo) {
@@ -437,11 +486,16 @@ impl Journal {
         if let Some(blocked_by) = self.later_conflict(seq) {
             return Err(Error::UndoConflict { seq, blocked_by });
         }
-        let Some((op, entry_scope)) = self.entry(seq).map(|e| (e.op.clone(), e.scope)) else {
+        let Some(entry) = self.entry(seq) else {
             return Ok(None);
         };
-        let (user, inverse) = self.applied(&op)?;
+        let entry_scope = entry.scope;
+        let (user, inverse) = self.applied(&entry.op)?;
+        let encoded_bytes = check_journal_bytes(
+            self.encoded_bytes - json_bytes(&entry.inverse)? + json_bytes(&inverse)?,
+        )?;
         self.user = user;
+        self.encoded_bytes = encoded_bytes;
         if let Some(e) = self.entry_mut(seq) {
             e.state = EntryState::Active;
             e.inverse = inverse.clone();
@@ -805,6 +859,18 @@ mod tests {
             ..SMALL
         };
         assert!(Journal::replay_with(patch_state(64), stored, tight).is_err());
+    }
+
+    #[test]
+    fn journal_byte_limit_refuses_an_edit_without_discarding_redo() {
+        let mut j = Journal::default();
+        j.apply(rename(1, "original"), meta(), None).unwrap();
+        j.undo(UndoScope::Global).unwrap();
+        j.encoded_bytes = MAX_JOURNAL_BYTES;
+        assert!(j.apply(rename(1, "too large"), meta(), None).is_err());
+        assert_eq!(j.len(), 1);
+        assert!(j.user_state().name(Address(1)).is_none());
+        assert!(j.can_redo(UndoScope::Global));
     }
 
     #[test]

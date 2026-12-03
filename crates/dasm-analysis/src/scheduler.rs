@@ -33,7 +33,7 @@ use dasm_core::pass::passes;
 use dasm_core::{
     Address, AddressRange, AnalysisDelta, AnalysisDriver, AnalysisPass, AnalysisProgress,
     AnalysisResults, AnalysisState, CancelToken, Change, ChangeKind, Error, Focus, FunctionSource,
-    Granularity, PassContext, PassId, PassScope, Snapshot, SnapshotHub,
+    Granularity, PassContext, PassId, PassScope, SnapshotHub,
 };
 
 use crate::common::{is_placeholder, returns_now, source_rank};
@@ -44,6 +44,17 @@ use crate::stage::{Generic, PassInfo, Stage, StageOutput};
 use crate::strings::StringsPass;
 use crate::sweep::LinearSweepPass;
 use crate::xrefs::XrefsPass;
+
+const MAX_DESCENT_STEPS: usize = 32 * 1024 * 1024;
+
+pub(crate) fn check_descent_budget(steps: usize) -> Result<(), Error> {
+    if steps > MAX_DESCENT_STEPS {
+        return Err(Error::InvalidOperation(
+            "function analysis exceeded its work budget".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Scheduler tunables.
 #[derive(Clone, Debug)]
@@ -137,6 +148,7 @@ struct State {
     hub: Option<Arc<SnapshotHub>>,
     phase: Phase,
     generation: u64,
+    input_revision: u64,
     working: AnalysisResults,
     pending: Vec<Pending>,
     running: BTreeMap<Key, RunInfo>,
@@ -149,6 +161,7 @@ struct State {
     focus: Focus,
     fs: FocusSets,
     done: u64,
+    descent_steps: usize,
     errors: u64,
     error: Option<String>,
     current_pass: Option<String>,
@@ -168,6 +181,8 @@ enum Event {
 }
 
 struct Publish {
+    generation: u64,
+    input_revision: u64,
     hub: Arc<SnapshotHub>,
     deltas: Vec<AnalysisDelta>,
     reset: bool,
@@ -274,7 +289,6 @@ impl Scheduler {
             .map(|s| PassInfo {
                 id: s.pass().id(),
                 granularity: s.pass().granularity(),
-                invalidated_by: s.pass().invalidated_by().to_vec(),
             })
             .collect();
         let range_scope = stages.iter().map(|s| s.range_scope()).collect();
@@ -291,6 +305,7 @@ impl Scheduler {
             hub: None,
             phase: Phase::NotStarted,
             generation: 0,
+            input_revision: 0,
             working: AnalysisResults::default(),
             pending: (0..n).map(|_| Pending::default()).collect(),
             running: BTreeMap::new(),
@@ -303,6 +318,7 @@ impl Scheduler {
             focus: Focus::default(),
             fs: FocusSets::default(),
             done: 0,
+            descent_steps: 0,
             errors: 0,
             error: None,
             current_pass: None,
@@ -564,6 +580,8 @@ impl Shared {
         };
         if let Some(job) = job {
             let Publish {
+                generation,
+                input_revision,
                 hub,
                 deltas,
                 reset,
@@ -582,24 +600,42 @@ impl Shared {
                 let slice: Vec<AnalysisDelta> = deltas.by_ref().take(128).collect();
                 let last = deltas.peek().is_none();
                 let progress = progress.clone();
-                hub.update_analysis(|r| {
-                    if reset_now {
-                        *r = AnalysisResults::default();
+                let applied = hub.update_if(|current| {
+                    if current.analysis_input_revision() != input_revision
+                        || lock(&self.state).generation != generation
+                    {
+                        return None;
                     }
+                    let mut results = if reset_now {
+                        AnalysisResults::default()
+                    } else {
+                        current.analysis().clone()
+                    };
                     for d in slice {
-                        r.apply(d);
+                        results.apply(d);
                     }
                     if last {
-                        r.progress = progress;
+                        results.progress = progress;
                     }
+                    Some(current.with_analysis(results))
                 });
+                if applied.is_none() {
+                    break;
+                }
             }
             if self.cancelled.load(Ordering::Relaxed) {
                 let p = AnalysisProgress {
                     state: AnalysisState::Cancelled,
                     ..progress
                 };
-                hub.update_analysis(|r| r.progress = p);
+                hub.update_if(|current| {
+                    if lock(&self.state).generation != generation {
+                        return None;
+                    }
+                    let mut results = current.analysis().clone();
+                    results.progress = p;
+                    Some(current.with_analysis(results))
+                });
             }
             let mut st = lock(&self.state);
             st.publishing = false;
@@ -639,6 +675,8 @@ impl Shared {
         st.last_publish = Instant::now();
         st.publishing = true;
         Some(Publish {
+            generation: st.generation,
+            input_revision: st.input_revision,
             hub,
             deltas: std::mem::take(&mut st.to_publish),
             reset: std::mem::take(&mut st.reset_results),
@@ -850,7 +888,7 @@ impl Shared {
             return;
         };
         if msg.generation != st.generation
-            || st.phase == Phase::Cancelled
+            || matches!(st.phase, Phase::Cancelled | Phase::Failed)
             || info.stale
             || info.token.is_cancelled()
         {
@@ -859,6 +897,17 @@ impl Shared {
         match msg.result {
             Ok(out) => {
                 st.done += 1;
+                st.descent_steps += out.descent_steps;
+                if let Err(error) = check_descent_budget(st.descent_steps) {
+                    Self::cancel_running(st);
+                    st.pending.iter_mut().for_each(|p| *p = Pending::default());
+                    st.to_publish.clear();
+                    st.error = Some(error.to_string());
+                    st.phase = Phase::Failed;
+                    st.current_pass = None;
+                    st.urgent = true;
+                    return;
+                }
                 self.merge(st, msg.key, out);
             }
             Err(Error::Cancelled) => {}
@@ -887,7 +936,9 @@ impl Shared {
             user.as_ref()
                 .is_some_and(|s| s.user().function_override(a) == Some(FunctionOverride::Delete))
         };
-        let StageOutput { delta, calls, deps } = out;
+        let StageOutput {
+            delta, calls, deps, ..
+        } = out;
         let mut acc = AnalysisDelta::default();
         let mut changed: Vec<Address> = Vec::new();
         let mut new_placeholders: Vec<Address> = Vec::new();
@@ -1151,7 +1202,10 @@ impl Shared {
         for f in st.working.functions() {
             if matches!(
                 f.source,
-                FunctionSource::Hint(_) | FunctionSource::User | FunctionSource::Prologue
+                FunctionSource::Hint(_)
+                    | FunctionSource::User
+                    | FunctionSource::UserCode
+                    | FunctionSource::Prologue
             ) && reached.insert(f.entry)
             {
                 stack.push(f.entry);
@@ -1204,230 +1258,75 @@ impl Shared {
         self.cancelled.store(false, Ordering::Relaxed);
         {
             let mut st = lock(&self.state);
-            Self::cancel_running(&mut st);
-            st.generation += 1;
-            st.working = AnalysisResults::default();
-            for p in &mut st.pending {
-                *p = Pending::default();
-            }
-            st.tables = Tables::default();
-            st.to_publish.clear();
-            st.done = 0;
-            st.errors = 0;
-            st.error = None;
-            st.gc_dirty = false;
-            st.current_pass = None;
-            let snap = hub.load();
-            let regions: Vec<AddressRange> = snap
-                .memory()
-                .regions()
-                .iter()
-                .filter(|r| !r.perms().execute)
-                .map(|r| r.range())
-                .collect();
-            for (p, info) in self.infos.iter().enumerate() {
-                let Some(pend) = st.pending.get_mut(p) else {
-                    continue;
-                };
-                match info.granularity {
-                    Granularity::Program => pend.prog = true,
-                    Granularity::Function => {
-                        if self.range_scope.get(p).copied().unwrap_or(false) {
-                            pend.ranges.extend(regions.iter().copied());
-                        }
-                    }
-                }
-            }
-            st.hub = Some(hub);
-            st.phase = Phase::Running;
-            st.reset_results = true;
-            st.urgent = true;
+            self.reset(&mut st, hub);
         }
         let _ = self.tx.send(Event::Wake);
     }
 
-    fn mark_range(&self, st: &mut State, p: usize, r: AddressRange) {
-        if let Some(pend) = st.pending.get_mut(p) {
-            pend.ranges.insert(r);
+    fn reset(&self, st: &mut State, hub: Arc<SnapshotHub>) {
+        Self::cancel_running(st);
+        st.generation += 1;
+        st.working = AnalysisResults::default();
+        for p in &mut st.pending {
+            *p = Pending::default();
         }
-        for (k, info) in st.running.iter_mut() {
-            if k.0 == p && matches!(k.1, Scope::Range(_)) {
-                info.token.cancel();
-                info.stale = true;
-            }
-        }
-    }
-
-    fn mark_prog(&self, st: &mut State, p: usize) {
-        if let Some(pend) = st.pending.get_mut(p) {
-            pend.prog = true;
-        }
-        if let Some(info) = st.running.get_mut(&(p, Scope::Prog)) {
-            info.token.cancel();
-            info.stale = true;
-        }
-    }
-
-    fn mark_func(&self, st: &mut State, p: usize, e: Address) {
-        if let Some(pend) = st.pending.get_mut(p) {
-            pend.funcs.insert(e);
-        }
-        if let Some(info) = st.running.get_mut(&(p, Scope::Func(e))) {
-            info.token.cancel();
-            info.stale = true;
-        }
-    }
-
-    fn affected(&self, st: &State, snap: &Snapshot, ch: &Change) -> Vec<Address> {
-        let r = ch.range;
-        let start = r.start();
-        let mut out: BTreeSet<Address> = BTreeSet::new();
-        // Addresses whose bytes or classification changed: `[start, cover)`.
-        // A `Definition` change carries only the start of the item, so its
-        // extent comes from the current definition (a removed definition
-        // has none; functions it truncated are found by `stopped` below).
-        let cover = match ch.kind {
-            ChangeKind::Bytes => Some(r.end().max(start)),
-            ChangeKind::Definition => {
-                let ptr = u64::from(snap.program().info().bits / 8);
-                let size = match snap.user().definition(start) {
-                    Some(dasm_core::ops::Definition::Data { ty }) => {
-                        ty.fixed_size(ptr).unwrap_or(1)
+        st.tables = Tables::default();
+        st.to_publish.clear();
+        st.done = 0;
+        st.descent_steps = 0;
+        st.errors = 0;
+        st.error = None;
+        st.gc_dirty = false;
+        st.current_pass = None;
+        let snap = hub.load();
+        st.input_revision = snap.analysis_input_revision();
+        let regions: Vec<AddressRange> = snap
+            .memory()
+            .regions()
+            .iter()
+            .filter(|r| !r.perms().execute)
+            .map(|r| r.range())
+            .collect();
+        for (p, info) in self.infos.iter().enumerate() {
+            let Some(pend) = st.pending.get_mut(p) else {
+                continue;
+            };
+            match info.granularity {
+                Granularity::Program => pend.prog = true,
+                Granularity::Function => {
+                    if self.range_scope.get(p).copied().unwrap_or(false) {
+                        pend.ranges.extend(regions.iter().copied());
                     }
-                    _ => 1,
-                };
-                Some(start.checked_add(size.max(1)).unwrap_or(Address(u64::MAX)))
-            }
-            _ => None,
-        };
-        if let Some(cover) = cover {
-            let lo = Address(start.get().saturating_sub(16));
-            // A cut or failed decode ends a function within one
-            // instruction of the changed range.
-            let near_hi = Address(start.get().saturating_add(16));
-            for f in st.working.functions() {
-                // Functions that never decoded may start just before.
-                // (After `Undefine` the old extent is unknown, so every
-                // empty function up to the largest item counts.)
-                let empty_hi = if ch.kind == ChangeKind::Definition {
-                    Address(start.get().saturating_add(dasm_core::model::MAX_DATA_SIZE))
-                } else {
-                    cover
-                };
-                let in_range = f.blocks.is_empty() && f.entry >= lo && f.entry < empty_hi;
-                let overlaps = f
-                    .blocks
-                    .iter()
-                    .any(|b| b.range().end() > start && b.range().start() < cover)
-                    || (f.entry >= start && f.entry < cover);
-                // A function that stopped right before the change: its
-                // last block should fall through but has no successor.
-                let stopped = f.blocks.iter().any(|b| {
-                    b.successors.is_empty()
-                        && b.range().end() >= lo
-                        && b.range().end() <= near_hi
-                        && b.insn_addresses().last().is_some_and(|last| {
-                            snap.memory()
-                                .read_up_to(last, snap.arch().max_insn_len())
-                                .and_then(|bytes| snap.arch().decode(&bytes, last).ok())
-                                .is_some_and(|d| d.flow.falls_through())
-                        })
-                });
-                if in_range || overlaps || stopped {
-                    out.insert(f.entry);
                 }
             }
         }
-        if ch.kind != ChangeKind::Bytes {
-            out.extend(
-                st.working
-                    .functions_containing(start)
-                    .iter()
-                    .map(|f| f.entry),
-            );
-            out.insert(start);
-            out.extend(st.tables.refs_to.get(&start).into_iter().flatten());
-        }
-        out.into_iter().collect()
+        st.hub = Some(hub);
+        st.phase = Phase::Running;
+        st.reset_results = true;
+        st.urgent = true;
     }
 
     fn invalidate(&self, changes: &[Change]) {
-        let mut st = lock(&self.state);
-        if matches!(
-            st.phase,
-            Phase::NotStarted | Phase::Cancelled | Phase::Failed
-        ) {
+        if !changes.iter().any(|change| {
+            matches!(
+                change.kind,
+                ChangeKind::Bytes | ChangeKind::Definition | ChangeKind::Function
+            )
+        }) {
             return;
         }
-        let Some(snap) = st.hub.as_ref().map(|h| h.load()) else {
+        let mut st = lock(&self.state);
+        if matches!(st.phase, Phase::NotStarted | Phase::Cancelled) {
+            return;
+        }
+        let Some(hub) = st.hub.clone() else {
             return;
         };
-        let mut touched = false;
-        for ch in changes {
-            if !ch.kind.affects_analysis() || ch.kind == ChangeKind::Type {
-                continue;
-            }
-            let entries = self.affected(&st, &snap, ch);
-            let range_kind = matches!(ch.kind, ChangeKind::Bytes | ChangeKind::Definition);
-            let regions: Vec<AddressRange> = snap
-                .memory()
-                .regions()
-                .iter()
-                .filter(|reg| !reg.perms().execute && reg.range().overlaps(&ch.range))
-                .map(|reg| reg.range())
-                .collect();
-            // Tasks already running read an older snapshot: whatever they
-            // are doing may be stale, so they are redone as well.
-            let running: Vec<Key> = st.running.keys().copied().collect();
-            for (p, info) in self.infos.iter().enumerate() {
-                if !info.invalidated_by.contains(&ch.kind) {
-                    continue;
-                }
-                touched = true;
-                let mut targets = vec![p];
-                targets.extend(self.dependents.get(p).into_iter().flatten().copied());
-                for q in targets {
-                    let Some(qi) = self.infos.get(q) else {
-                        continue;
-                    };
-                    let ranged = self.range_scope.get(q).copied().unwrap_or(false) && range_kind;
-                    if ranged {
-                        for reg in &regions {
-                            self.mark_range(&mut st, q, *reg);
-                        }
-                        for &(rp, scope) in &running {
-                            if let (true, Scope::Range(r)) = (rp == q, scope) {
-                                self.mark_range(&mut st, q, r);
-                            }
-                        }
-                    }
-                    match qi.granularity {
-                        Granularity::Function => {
-                            for &e in &entries {
-                                if st.working.function_at(e).is_some() {
-                                    self.mark_func(&mut st, q, e);
-                                }
-                            }
-                            for &(rp, scope) in &running {
-                                if let (true, Scope::Func(e)) = (rp == q, scope) {
-                                    self.mark_func(&mut st, q, e);
-                                }
-                            }
-                        }
-                        Granularity::Program => {
-                            if !ranged {
-                                self.mark_prog(&mut st, q);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if touched {
-            st.phase = Phase::Running;
-            drop(st);
-            let _ = self.tx.send(Event::Wake);
-        }
+        // Seeds, discovery, and the noreturn fixpoint all read one
+        // another's results. Restart them together on semantic edits.
+        self.reset(&mut st, hub);
+        drop(st);
+        let _ = self.tx.send(Event::Wake);
     }
 
     fn cancel(&self) {

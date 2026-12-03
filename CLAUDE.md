@@ -1,7 +1,7 @@
 # dasm — Linux-first disassembler
 
 Design: `docs/design.md`. Decisions: `docs/adr/`. JSON contract: `docs/api/analyze-json.md`.
-Apache-2.0. Core: Rust (cargo workspace). UI: C++ Qt 6 Widgets + Qt Advanced Docking System, bridged with cxx-qt.
+Apache-2.0. Core: Rust (cargo workspace). UI: C++ Qt 6 Widgets, bridged with cxx-qt.
 
 Local-only files (git-ignored): `docs/internal/` holds the plan, handoff, review reports and `KNOWN_ISSUES.md`; `.claude/` holds agent role definitions.
 
@@ -40,7 +40,7 @@ Changes to the public `dasm-core` API go through the Architect and an ADR.
 ```bash
 cargo test --workspace --all-features
 cargo clippy --workspace --all-targets --all-features -- -D warnings
-cmake -S ui -B build -G Ninja && cmake --build build && QT_QPA_PLATFORM=offscreen ctest --test-dir build
+cmake -S ui -B build/tests -G Ninja -DDASM_TEST_HOOKS=ON && cmake --build build/tests && QT_QPA_PLATFORM=offscreen ctest --test-dir build/tests
 scripts/fixtures/build.sh
 DASM_BIN=target/release/dasm DASM_STRICT=1 cargo test -p dasm-tests --test golden
 ```

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rasm workspace mockup</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#13171d;color:#dce4ef;font:14px system-ui}
+header,footer{display:flex;align-items:center;gap:18px;padding:0 16px;background:#1a2028}
+header{height:48px;border-bottom:1px solid #303a47}footer{height:28px;border-top:1px solid #303a47;font-size:12px}
+header span:last-child,footer span:last-child{margin-left:auto;color:#aab8ca}
+main{display:grid;grid-template-columns:48px minmax(160px,238px) minmax(0,1fr);height:calc(100vh - 76px)}
+nav,aside{background:#1a2028;border-right:1px solid #303a47;padding:10px 6px}
+button,input{font:inherit;color:inherit;background:#233041;border:1px solid #36465a;border-radius:4px;padding:6px}
+nav button{display:block;width:34px;margin-bottom:8px}button[aria-pressed=true]{color:#a5d7ff;background:#263d51;border-color:#76bce9}
+aside h2{margin:2px 6px 12px;font-size:14px}aside input{width:100%}aside ul{list-style:none;padding:0}
+li{padding:7px 8px;overflow-wrap:anywhere}li:first-child{background:#263d51}article{overflow:auto}
+.tab{padding:10px 16px;border-bottom:1px solid #303a47;font-weight:600}
+pre{margin:0;padding:16px 0;font:14px/1.9 ui-monospace,monospace}.line{display:block;padding:0 16px}
+.sel{background:#25384b}.muted{color:#aab8ca}.mn{color:#9fcafa}.label{color:#9fe0c6}
+</style>
+<header><strong>rasm</strong><span>sample.elf</span><span>Ctrl+K · Command palette</span></header>
+<main>
+<nav aria-label="Explorer"><button aria-label="Functions" aria-pressed="true" data-panel="Functions">ƒ</button><button aria-label="Strings" aria-pressed="false" data-panel="Strings">≡</button><button aria-label="Imports" aria-pressed="false" data-panel="Imports">↗</button></nav>
+<aside><h2>Functions</h2><input aria-label="Filter list" placeholder="Filter functions"><ul></ul></aside>
+<article aria-label="Disassembly"><div class="tab">.text / main</div><pre><span class="line label">main:</span><span class="line sel"><span class="muted">401130  55              </span><span class="mn">push</span>  rbp</span><span class="line"><span class="muted">401131  48 89 e5        </span><span class="mn">mov</span>   rbp, rsp</span><span class="line"><span class="muted">401134  48 8d 3d c9…    </span><span class="mn">lea</span>   rdi, [rip + message]</span><span class="line"><span class="muted">40113b  e8 f0 fe ff ff  </span><span class="mn">call</span>  <span class="label">puts@plt</span></span><span class="line"><span class="muted">401140  31 c0           </span><span class="mn">xor</span>   eax, eax</span><span class="line"><span class="muted">401142  5d              </span><span class="mn">pop</span>   rbp</span><span class="line"><span class="muted">401143  c3              </span><span class="mn">ret</span></span></pre></article>
+</main>
+<footer><span>ELF · x86-64</span><span>Analysis complete</span><span>0x401130</span></footer>
+<script>
+const entries = {Functions:['main','_start','puts@plt'], Strings:['message · Hello, world!'], Imports:['puts · libc.so.6']};
+const input = document.querySelector('input');
+const list = document.querySelector('ul');
+let panel = 'Functions';
+function render() {
+  list.replaceChildren(...entries[panel].filter(entry => entry.toLowerCase().includes(input.value.toLowerCase())).map(entry => {
+    const item = document.createElement('li');
+    item.textContent = entry;
+    return item;
+  }));
+}
+document.querySelectorAll('nav button').forEach(button => button.onclick = () => {
+  document.querySelector('[aria-pressed=true]').setAttribute('aria-pressed','false');
+  button.setAttribute('aria-pressed','true');
+  panel = button.dataset.panel;
+  document.querySelector('h2').textContent = panel;
+  input.placeholder = 'Filter ' + panel.toLowerCase();
+  input.value = '';
+  render();
+});
+input.oninput = render;
+render();
+</script>
+</html>

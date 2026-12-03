@@ -1,6 +1,6 @@
 //! The `linear_sweep` pass: functions in code no other pass reached.
 
-use dasm_core::ops::{Definition, FunctionOverride};
+use dasm_core::ops::FunctionOverride;
 use dasm_core::pass::passes;
 use dasm_core::{
     Address, AnalysisDelta, AnalysisPass, ChangeKind, Error, Flow, FunctionSource, Granularity,
@@ -17,8 +17,7 @@ use crate::stage::{Stage, StageOutput};
 /// skipping padding) becomes a function with source `Prologue`. After a
 /// prologue the scan resumes past the fall-through body that the
 /// `functions` pass will cover anyway, so one sweep round finds every
-/// prologue of the gap instead of one per round. Uncovered addresses the
-/// user defined as code become functions with source `User`.
+/// prologue of the gap instead of one per round.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LinearSweepPass;
 
@@ -39,13 +38,6 @@ fn coverage(snap: &dasm_core::Snapshot) -> Vec<(u64, u64)> {
         }
     }
     merged
-}
-
-fn is_covered(cov: &[(u64, u64)], a: u64) -> bool {
-    let i = cov.partition_point(|(s, _)| *s <= a);
-    i.checked_sub(1)
-        .and_then(|j| cov.get(j))
-        .is_some_and(|(_, e)| a < *e)
 }
 
 /// The address after the fall-through body starting at `entry`: decodes
@@ -144,14 +136,6 @@ impl Stage for LinearSweepPass {
                 && !in_user_data(snap, a)
                 && fetch(snap, a).is_some()
         };
-
-        for (a, def) in snap.user().definitions() {
-            if matches!(def, Definition::Code) && !is_covered(&cov, a.get()) && usable(a) {
-                delta
-                    .upsert_functions
-                    .push(placeholder(a, FunctionSource::User));
-            }
-        }
 
         let mut steps = 0usize;
         for region in snap.memory().regions() {

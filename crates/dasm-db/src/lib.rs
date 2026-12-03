@@ -50,6 +50,7 @@ pub struct SqliteStore {
     budget: Arc<Budget>,
     /// Most journal entries loaded (a field so tests can lower it).
     max_entries: usize,
+    journal_usage: Option<(i64, usize, i64)>,
     /// Format version set before the source was saved: written together
     /// with the source in one transaction (project creation is atomic).
     pending_format: Option<u32>,
@@ -171,6 +172,7 @@ impl SqliteStore {
             conn,
             budget,
             max_entries: MAX_JOURNAL_ENTRIES,
+            journal_usage: None,
             pending_format: None,
         };
         store.migrate()?;
@@ -295,6 +297,43 @@ fn check_len(what: &str, len: Option<i64>, max: i64) -> Result<(), Error> {
         Some(l) if l > max => Err(too_big(what, l)),
         _ => Ok(()),
     }
+}
+
+fn field_size(what: &str, value: &str) -> Result<i64, Error> {
+    let len = i64::try_from(value.len()).unwrap_or(i64::MAX);
+    check_len(what, Some(len), MAX_FIELD_BYTES)?;
+    Ok(len)
+}
+
+fn check_journal_usage(count: usize, bytes: i64, max_entries: usize) -> Result<(), Error> {
+    if count > max_entries || bytes > MAX_JOURNAL_BYTES {
+        return Err(Error::Store(format!(
+            "journal exceeds {max_entries} entries or {MAX_JOURNAL_BYTES} bytes"
+        )));
+    }
+    Ok(())
+}
+
+fn journal_usage(conn: &Connection, max_entries: usize) -> Result<(usize, i64), Error> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT length(CAST(op AS BLOB)), length(CAST(inverse AS BLOB)),
+         length(CAST(meta AS BLOB)) FROM journal ORDER BY seq",
+        )
+        .map_err(db_err)?;
+    let mut rows = stmt.query([]).map_err(db_err)?;
+    let mut count = 0;
+    let mut bytes = 0;
+    while let Some(row) = rows.next().map_err(db_err)? {
+        count += 1;
+        for (index, what) in [(0, "op"), (1, "inverse"), (2, "meta")] {
+            let len = row.get(index).map_err(db_err)?;
+            check_len(what, len, MAX_FIELD_BYTES)?;
+            bytes += len.unwrap_or_default();
+        }
+        check_journal_usage(count, bytes, max_entries)?;
+    }
+    Ok((count, bytes))
 }
 
 fn state_to_str(state: EntryState) -> Result<&'static str, Error> {
@@ -515,29 +554,50 @@ impl ProjectStore for SqliteStore {
             return Ok(());
         }
         // Dropping `tx` on an early return rolls everything back.
-        let tx = self.conn.transaction().map_err(db_err)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(db_err)?;
+        let version: i64 = tx
+            .query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(db_err)?;
+        let (mut count, mut bytes) = match self.journal_usage {
+            Some((cached, count, bytes)) if cached == version => (count, bytes),
+            _ => journal_usage(&tx, self.max_entries)?,
+        };
         {
             let mut insert = tx
                 .prepare_cached(
-                    "INSERT INTO journal (seq, op, inverse, meta, scope, state) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    "INSERT INTO journal (seq, op, inverse, meta, scope, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 )
                 .map_err(db_err)?;
             let mut update = tx
                 .prepare_cached("UPDATE journal SET state = ?2, inverse = ?3 WHERE seq = ?1")
                 .map_err(db_err)?;
+            let mut previous = tx
+                .prepare_cached("SELECT length(CAST(inverse AS BLOB)) FROM journal WHERE seq = ?1")
+                .map_err(db_err)?;
             for event in events {
                 match event {
                     JournalEvent::Appended(e) => {
                         let scope = e.scope.map(|a| i64::from_ne_bytes(a.0.to_ne_bytes()));
+                        let op = to_json("op", &e.op)?;
+                        let inverse = to_json("inverse", &e.inverse)?;
+                        let meta = to_json("meta", &e.meta)?;
+                        bytes += field_size("op", &op)?
+                            + field_size("inverse", &inverse)?
+                            + field_size("meta", &meta)?;
+                        count += 1;
+                        check_journal_usage(count, bytes, self.max_entries)?;
                         insert
                             .execute(params![
                                 seq_to_db(e.seq)?,
-                                to_json("op", &e.op)?,
-                                to_json("inverse", &e.inverse)?,
-                                to_json("meta", &e.meta)?,
+                                op,
+                                inverse,
+                                meta,
                                 scope,
-                                state_to_str(e.state)?,
+                                state_to_str(e.state)?
                             ])
                             .map_err(db_err)?;
                     }
@@ -546,21 +606,22 @@ impl ProjectStore for SqliteStore {
                         state,
                         inverse,
                     } => {
-                        let n = update
-                            .execute(params![
-                                seq_to_db(*seq)?,
-                                state_to_str(*state)?,
-                                to_json("inverse", inverse)?,
-                            ])
+                        let id = seq_to_db(*seq)?;
+                        let old: i64 =
+                            previous.query_row([id], |row| row.get(0)).map_err(db_err)?;
+                        let inverse = to_json("inverse", inverse)?;
+                        bytes += field_size("inverse", &inverse)? - old;
+                        check_journal_usage(count, bytes, self.max_entries)?;
+                        update
+                            .execute(params![id, state_to_str(*state)?, inverse])
                             .map_err(db_err)?;
-                        if n != 1 {
-                            return Err(Error::Store(format!("unknown seq {seq}")));
-                        }
                     }
                 }
             }
         }
-        tx.commit().map_err(db_err)
+        tx.commit().map_err(db_err)?;
+        self.journal_usage = Some((version, count, bytes));
+        Ok(())
     }
 
     fn format_version(&mut self) -> Result<Option<u32>, Error> {
@@ -863,6 +924,57 @@ mod tests {
         let mut s = SqliteStore::open(&path).unwrap();
         let err = s.load_journal().unwrap_err().to_string();
         assert!(err.contains("op is"), "{err}");
+    }
+
+    #[test]
+    fn record_limits_are_atomic_and_notice_other_connections() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("journal.dasm");
+        let mut first = SqliteStore::create(&path).unwrap();
+        let mut second = SqliteStore::open(&path).unwrap();
+        first.max_entries = 2;
+        let event = |seq| {
+            let op = Operation::Bookmark {
+                address: Address(seq),
+                note: None,
+            };
+            JournalEvent::Appended(JournalEntry {
+                seq,
+                inverse: op.clone(),
+                op,
+                meta: OpMeta::now("test", dasm_core::OpSource::Cli),
+                scope: None,
+                state: EntryState::Active,
+            })
+        };
+        first.record(&[event(1)]).unwrap();
+        assert!(first.record(&[event(2), event(3)]).is_err());
+        assert_eq!(first.load_journal().unwrap().len(), 1);
+        second.record(&[event(2)]).unwrap();
+        assert!(first.record(&[event(3)]).is_err());
+        assert_eq!(first.load_journal().unwrap().len(), 2);
+
+        let budget = Arc::clone(&second.budget);
+        second
+            .conn
+            .progress_handler(
+                1,
+                Some(move || {
+                    // Interrupt only once so SQLite can execute the rollback.
+                    budget.used.fetch_add(1, Ordering::Relaxed) == 150
+                }),
+            )
+            .unwrap();
+        let batch: Vec<_> = (3..100).map(event).collect();
+        assert!(
+            second
+                .record(&batch)
+                .unwrap_err()
+                .to_string()
+                .contains("interrupt")
+        );
+        harden(&mut second.conn, &second.budget).unwrap();
+        assert_eq!(second.load_journal().unwrap().len(), 2);
     }
 
     #[test]

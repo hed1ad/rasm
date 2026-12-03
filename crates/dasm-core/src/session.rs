@@ -25,6 +25,7 @@ struct Inner {
 pub struct Session {
     hub: Arc<SnapshotHub>,
     inner: Mutex<Inner>,
+    history: Mutex<Journal>,
     driver: Arc<dyn AnalysisDriver>,
     author: String,
 }
@@ -117,6 +118,7 @@ impl Session {
         driver.start(Arc::clone(&hub));
         Ok(Session {
             hub,
+            history: Mutex::new(journal.clone()),
             inner: Mutex::new(Inner { journal, store }),
             driver,
             author,
@@ -148,11 +150,7 @@ impl Session {
             let mut next = inner.journal.clone();
             let events = next.apply(op, meta, scope)?;
             inner.store.record(&events)?;
-            inner.journal = next;
-            self.hub.publish_user(
-                inner.journal.user_state().clone(),
-                undo_info(&inner.journal),
-            );
+            self.publish_journal(&mut inner, next, &changes);
             inner.journal.next_seq().saturating_sub(1)
         };
         if changes.iter().any(|c| c.kind.affects_analysis()) {
@@ -184,21 +182,48 @@ impl Session {
             let Some(event) = event else {
                 return Ok(false);
             };
+            if let crate::journal::JournalEvent::StateChanged { seq, inverse, .. } = &event
+                && next.has_active_after(*seq)
+                && inverse
+                    .changes()
+                    .iter()
+                    .any(|change| change.kind == crate::ChangeKind::Bytes)
+            {
+                // Out-of-order undo/redo can change the size of intermediate
+                // overlays even if the current overlay is within its limit.
+                let base = self.snapshot().image().memory.clone();
+                Journal::replay(UserState::new(base), next.entries().cloned().collect())?;
+            }
             inner.store.record(std::slice::from_ref(&event))?;
-            inner.journal = next;
-            self.hub.publish_user(
-                inner.journal.user_state().clone(),
-                undo_info(&inner.journal),
-            );
-            match event {
+            let changes = match event {
                 crate::journal::JournalEvent::StateChanged { inverse, .. } => inverse.changes(),
                 crate::journal::JournalEvent::Appended(e) => e.op.changes(),
-            }
+            };
+            self.publish_journal(&mut inner, next, &changes);
+            changes
         };
         if changes.iter().any(|c| c.kind.affects_analysis()) {
             self.driver.invalidate(&changes);
         }
         Ok(true)
+    }
+
+    fn publish_journal(&self, inner: &mut Inner, next: Journal, changes: &[crate::Change]) {
+        *self.history.lock().unwrap_or_else(PoisonError::into_inner) = next.clone();
+        inner.journal = next;
+        let analysis_input_changed = changes.iter().any(|change| {
+            matches!(
+                change.kind,
+                crate::ChangeKind::Bytes
+                    | crate::ChangeKind::Definition
+                    | crate::ChangeKind::Function
+            )
+        });
+        self.hub.publish_user_edit(
+            inner.journal.user_state().clone(),
+            undo_info(&inner.journal),
+            analysis_input_changed,
+        );
     }
 
     /// True if [`Session::undo`] would do something in `scope` (it may
@@ -227,10 +252,12 @@ impl Session {
     /// not meant for per-frame calls.
     #[must_use]
     pub fn history(&self, scope: UndoScope) -> Vec<JournalEntry> {
-        self.inner
+        let journal = self
+            .history
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .journal
+            .clone();
+        journal
             .entries()
             .filter(|e| match scope {
                 UndoScope::Global => true,
@@ -288,5 +315,72 @@ fn undo_info(j: &Journal) -> UndoInfo {
         can_undo: j.can_undo(UndoScope::Global),
         can_redo: j.can_redo(UndoScope::Global),
         last_seq: j.next_seq().saturating_sub(1),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{addrs, mock_session};
+
+    #[test]
+    fn history_reads_committed_edits_without_the_store_lock() {
+        let session = Arc::new(mock_session().unwrap());
+        session
+            .apply(
+                Operation::Rename {
+                    address: addrs::START,
+                    name: Some("new_entry".into()),
+                },
+                OpSource::Ui,
+            )
+            .unwrap();
+        let store_lock = session.inner.lock().unwrap();
+        let (send, receive) = std::sync::mpsc::channel();
+        let read_session = Arc::clone(&session);
+        let reader = std::thread::spawn(move || {
+            send.send(read_session.history(UndoScope::Global).len())
+                .unwrap();
+        });
+        let result = receive.recv_timeout(std::time::Duration::from_secs(2));
+        drop(store_lock);
+        reader.join().unwrap();
+        assert_eq!(result.unwrap(), 1);
+    }
+
+    #[test]
+    fn semantic_edits_reject_an_old_analysis_publication() {
+        let session = mock_session().unwrap();
+        let revision = session.snapshot().analysis_input_revision();
+        session
+            .apply(
+                Operation::Rename {
+                    address: addrs::START,
+                    name: Some("new_entry".into()),
+                },
+                OpSource::Ui,
+            )
+            .unwrap();
+        assert_eq!(session.snapshot().analysis_input_revision(), revision);
+        session
+            .apply(
+                Operation::PatchBytes {
+                    address: addrs::START,
+                    bytes: vec![0x90],
+                },
+                OpSource::Ui,
+            )
+            .unwrap();
+        let before = session.snapshot();
+        assert!(
+            session
+                .hub()
+                .update_if(|current| {
+                    (current.analysis_input_revision() == revision).then(|| current.clone())
+                })
+                .is_none()
+        );
+        assert_eq!(session.snapshot().generation(), before.generation());
+        assert_ne!(before.analysis_input_revision(), revision);
     }
 }

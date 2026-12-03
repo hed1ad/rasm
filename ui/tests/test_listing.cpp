@@ -1,5 +1,9 @@
 // 15: the virtualized listing view (keys, scrollbar, wheel, goTo, links).
+#include <QElapsedTimer>
+#include <QScopeGuard>
 #include <QScrollBar>
+#include <QTemporaryDir>
+#include <QTimer>
 #include <QSignalSpy>
 #include <QTest>
 #include <QWheelEvent>
@@ -180,6 +184,67 @@ private slots:
         QTest::mouseClick(lv_->viewport(), Qt::LeftButton, {}, main_hit.first.center());
         QVERIFY(spy.count() >= 1);
         QCOMPARE(spy.at(0).at(0).toULongLong(), quint64(0x401010));
+    }
+
+    void forwardScrollKeepsRowsAlignedAcrossRegions() {
+        for (int step = 0; step < 32; ++step) {
+            wheel(-120);
+            paint();
+            const auto expected = s_->listingFrom(lv_->topAddress(), lv_->rowCount());
+            QCOMPARE(expected.size(), static_cast<size_t>(lv_->rowCount()));
+            for (int row = 0; row < lv_->rowCount(); ++row) {
+                QCOMPARE(lv_->rowAddress(row), expected[static_cast<size_t>(row)].addr);
+            }
+        }
+        QVERIFY(lv_->topAddress() >= 0x402000);
+    }
+
+    void realBinaryLatency() {
+        const auto path = qEnvironmentVariable("DASM_BENCH_BINARY");
+        if (path.isEmpty()) QSKIP("Set DASM_BENCH_BINARY to an ELF file");
+        QTemporaryDir data;
+        QVERIFY(data.isValid());
+        const auto previous = qgetenv("XDG_DATA_HOME");
+        qputenv("XDG_DATA_HOME", data.path().toUtf8());
+        const auto restore = qScopeGuard([&] {
+            if (previous.isNull()) qunsetenv("XDG_DATA_HOME");
+            else qputenv("XDG_DATA_HOME", previous);
+        });
+        QElapsedTimer elapsed;
+        QTimer ticker;
+        ticker.setTimerType(Qt::PreciseTimer);
+        ticker.setInterval(16);
+        qint64 lastTick = 0, maxTick = 0, maxScroll = 0, firstPublication = -1;
+        int frames = 0;
+        dasm::MainWindow measured;
+        connect(&ticker, &QTimer::timeout, this, [&] {
+            const auto now = elapsed.elapsed();
+            maxTick = qMax(maxTick, now - lastTick);
+            lastTick = now;
+            if (firstPublication < 0 && s_->status().function_count > 0) firstPublication = now;
+            if (!s_->isOpen()) return;
+            wheel(-120);
+            measured.grab();
+            maxScroll = qMax(maxScroll, elapsed.elapsed() - now);
+            ++frames;
+        });
+
+        win_.reset();
+        measured.resize(1200, 800);
+        measured.show();
+        lv_ = measured.listing();
+        s_ = &measured.session();
+        QSignalSpy opened(s_, &SessionObject::opened);
+        elapsed.start();
+        ticker.start();
+        measured.openFile(path);
+        QVERIFY(opened.wait(15000));
+        QTRY_VERIFY_WITH_TIMEOUT(firstPublication >= 0, 30000);
+        QTest::qWait(1000);
+        ticker.stop();
+        QVERIFY(frames > 0);
+        qInfo("first_publication_ms=%lld max_event_gap_ms=%lld max_scroll_ms=%lld frames=%d",
+              firstPublication, maxTick, maxScroll, frames);
     }
 
     void clickSelectsTheClickedRow() {

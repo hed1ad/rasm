@@ -11,6 +11,8 @@
 //! Nothing here panics on malformed input: every byte sequence is either an
 //! instruction or a [`DecodeError`].
 
+mod jump_table;
+
 use dasm_core::{
     Address, Arch, ArchId, DecodeError, DecodedInsn, Flow, InsnRef, RenderedInsn, SymbolLookup,
     Target, Token, TokenKind, XrefKind,
@@ -276,6 +278,14 @@ impl Arch for X86_64 {
 
     fn max_insn_len(&self) -> usize {
         MAX_LEN
+    }
+
+    fn jump_table_targets(
+        &self,
+        memory: &dasm_core::MemoryMap,
+        window: &[Address],
+    ) -> Vec<Address> {
+        jump_table::targets(memory, window).unwrap_or_default()
     }
 
     fn decode(&self, bytes: &[u8], address: Address) -> Result<DecodedInsn, DecodeError> {
