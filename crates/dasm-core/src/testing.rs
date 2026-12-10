@@ -1173,6 +1173,56 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_elf_entry_has_a_display_name() {
+        let named = mock_session().unwrap();
+        let mut image = synthetic_image().unwrap();
+        let entry_symbol = image
+            .symbols
+            .iter_mut()
+            .find(|s| s.address == addrs::START)
+            .unwrap();
+        entry_symbol.name = "custom_entry".to_owned();
+        let snap = Snapshot::initial(Arc::new(Program::new(image.clone(), Arc::new(MockArch))));
+        assert_eq!(
+            snap.display_name(addrs::START).as_deref(),
+            Some("custom_entry")
+        );
+
+        image.symbols.retain(|s| s.address != addrs::START);
+        let session = Session::open(
+            Program::new(image, Arc::new(MockArch)),
+            synthetic_source(),
+            Box::new(InMemoryStore::new()),
+            Arc::new(StaticDriver::default()),
+            "tester",
+        )
+        .unwrap();
+        let snap = session.snapshot();
+        let entry = snap.analysis().function_at(addrs::START).unwrap();
+        assert_eq!(snap.function_name(entry), "_start");
+        assert_eq!(snap.display_name(addrs::START).as_deref(), Some("_start"));
+        assert_eq!(snap.program().symbol_name(addrs::START), None);
+        assert_eq!(
+            snap.display_name(addrs::MAIN),
+            named.snapshot().display_name(addrs::MAIN)
+        );
+
+        session
+            .apply(
+                Operation::Rename {
+                    address: addrs::START,
+                    name: Some("my_entry".to_owned()),
+                },
+                OpSource::Ui,
+            )
+            .unwrap();
+        assert_eq!(
+            session.snapshot().display_name(addrs::START).as_deref(),
+            Some("my_entry")
+        );
+    }
+
+    #[test]
     fn untrusted_symbol_names_are_sanitized_for_display() {
         let mut image = synthetic_image().unwrap();
         image.symbols.push(Symbol {

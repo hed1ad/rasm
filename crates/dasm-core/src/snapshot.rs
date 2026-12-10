@@ -16,7 +16,7 @@ use arc_swap::ArcSwap;
 use crate::address::{Address, AddressRange};
 use crate::arch::Arch;
 use crate::error::{DecodeError, Error};
-use crate::image::{BinaryInfo, LoadedImage, SymbolBinding};
+use crate::image::{BinaryFormat, BinaryInfo, BinaryKind, LoadedImage, SymbolBinding};
 use crate::insn::{RenderedInsn, SymbolLookup};
 use crate::memory::MemoryMap;
 use crate::model::{AnalysisResults, DataType, Function, StringEncoding};
@@ -261,7 +261,7 @@ impl Snapshot {
     }
 
     /// Display name of exactly `addr`: user name, else loader symbol, else
-    /// `sub_<hex>` for function entries.
+    /// a generated name for function entries.
     #[must_use]
     pub fn display_name(&self, addr: Address) -> Option<String> {
         if let Some(n) = self.user.name(addr) {
@@ -272,14 +272,29 @@ impl Snapshot {
         }
         self.analysis
             .function_at(addr)
-            .map(|_| format!("sub_{:x}", addr.get()))
+            .map(|_| self.default_function_name(addr))
     }
 
     /// Name of a function (always succeeds).
     #[must_use]
     pub fn function_name(&self, f: &Function) -> String {
         self.display_name(f.entry)
-            .unwrap_or_else(|| format!("sub_{:x}", f.entry.get()))
+            .unwrap_or_else(|| self.default_function_name(f.entry))
+    }
+
+    fn default_function_name(&self, addr: Address) -> String {
+        let info = self.program.info();
+        if info.format == BinaryFormat::Elf
+            && matches!(
+                info.kind,
+                BinaryKind::Executable | BinaryKind::PieExecutable
+            )
+            && info.entry == Some(addr)
+        {
+            "_start".to_owned()
+        } else {
+            format!("sub_{:x}", addr.get())
+        }
     }
 
     /// Renders the instruction at `addr` with current names.
