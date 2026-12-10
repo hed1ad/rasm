@@ -30,6 +30,25 @@ cmake -S ui -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build
 ```
 
+### Offline GUI builds
+
+Prepare local copies of [cxx-qt-cmake 0.10.0](https://github.com/KDAB/cxx-qt-cmake/tree/0.10.0)
+and [Corrosion 0.5.2](https://github.com/corrosion-rs/corrosion/tree/v0.5.2).
+Populate Cargo's cache with `cargo fetch --locked` while online, or supply
+vendored crates through Cargo's source configuration. Then build with:
+
+```bash
+cmake -S ui -B build/offline -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DDASM_OFFLINE=ON \
+  -DFETCHCONTENT_SOURCE_DIR_CXXQT=/path/to/cxx-qt-cmake \
+  -DFETCHCONTENT_SOURCE_DIR_CORROSION=/path/to/corrosion
+cmake --build build/offline
+```
+
+If CMake can find an installed Corrosion package, the Corrosion source path
+can be omitted. Offline mode uses the checked-in Cargo lockfile and fails if
+a dependency is missing locally.
+
 ## Usage
 
 ```bash
