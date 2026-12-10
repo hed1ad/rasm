@@ -42,8 +42,8 @@ dasm-db = { path = "crates/dasm-db" }
 # core model
 arc-swap = "1.9.3"
 imbl = "7.0.2"
-serde = { version = "1.0.229", features = ["derive", "rc"] }
-serde_json = "1.0.154"
+serde = { version = "1.0.230", features = ["derive", "rc"] }
+serde_json = "1.0.157"
 thiserror = "2.0.21"
 
 # loaders / decoders
