@@ -146,6 +146,11 @@ pub mod qobject {
         #[cxx_name = "openPath"]
         fn open_path(self: Pin<&mut SessionObject>, path: &QString);
 
+        /// Opens a binary with an explicitly chosen project in the background.
+        #[qinvokable]
+        #[cxx_name = "openPathWithProject"]
+        fn open_path_with_project(self: Pin<&mut SessionObject>, path: &QString, project: &QString);
+
         /// Diagnostics for tests: like `openMock` but the build takes `delay_ms`.
         #[cfg(feature = "test_hooks")]
         #[qinvokable]
@@ -432,7 +437,17 @@ impl qobject::SessionObject {
     }
 
     pub fn open_path(self: Pin<&mut Self>, path: &QString) {
-        self.start_open(open::Source::Path(path.to_string()));
+        self.start_open(open::Source::Path {
+            binary: path.to_string(),
+            project: None,
+        });
+    }
+
+    pub fn open_path_with_project(self: Pin<&mut Self>, path: &QString, project: &QString) {
+        self.start_open(open::Source::Path {
+            binary: path.to_string(),
+            project: Some(project.to_string()),
+        });
     }
 
     #[cfg(feature = "test_hooks")]

@@ -13,8 +13,11 @@ pub(crate) enum Source {
     /// The synthetic program after a delay (tests of overlapping opens).
     #[cfg(feature = "test_hooks")]
     MockDelayed(u64),
-    /// A file on disk.
-    Path(String),
+    /// A binary on disk with an optional explicitly selected project.
+    Path {
+        binary: String,
+        project: Option<String>,
+    },
 }
 
 /// Builds a session; runs on a background thread.
@@ -31,15 +34,18 @@ pub(crate) fn build_session(source: &Source) -> Result<Arc<Session>, String> {
             std::thread::sleep(std::time::Duration::from_millis(*ms));
             build_session(&Source::Mock)
         }
-        Source::Path(path) => open_path(path)
+        Source::Path { binary, project } => open_path(binary, project.as_deref())
             .map(Arc::new)
-            .map_err(|e| format!("cannot open {path}: {e}")),
+            .map_err(|e| match project {
+                Some(project) => format!("cannot open {binary} with project {project}: {e}"),
+                None => format!("cannot open {binary}: {e}"),
+            }),
     }
 }
 
-/// Opens `path` with the real backends. The project lives in the user's data
-/// directory, keyed by the file's SHA-256, so edits survive a restart.
-fn open_path(path: &str) -> Result<Session, dasm_core::Error> {
+/// Opens a binary and its project. By default the project is keyed by the
+/// binary's SHA-256 in the user's data directory.
+fn open_path(path: &str, project: Option<&str>) -> Result<Session, dasm_core::Error> {
     use dasm_core::{Error, LoadOptions, Program, Registry, SharedBytes, StoredSource, sha256};
     let bytes =
         SharedBytes::from(std::fs::read(path).map_err(|e| Error::InvalidArgument(e.to_string()))?);
@@ -52,11 +58,17 @@ fn open_path(path: &str) -> Result<Session, dasm_core::Error> {
     let name = std::path::Path::new(path)
         .file_name()
         .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned());
-    let project = project_path(&sha256(bytes.as_slice()))?;
-    let store = if project.exists() {
-        dasm_db::SqliteStore::open(&project)?
-    } else {
-        dasm_db::SqliteStore::create(&project)?
+    let project = match project {
+        Some(path) => std::path::PathBuf::from(path),
+        None => project_path(&sha256(bytes.as_slice()))?,
+    };
+    let store = match std::fs::symlink_metadata(&project) {
+        Ok(meta) if meta.is_file() && meta.len() == 0 => dasm_db::SqliteStore::create(&project)?,
+        Ok(_) => dasm_db::SqliteStore::open(&project)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            dasm_db::SqliteStore::create(&project)?
+        }
+        Err(e) => return Err(Error::Store(format!("{}: {e}", project.display()))),
     };
     let source = StoredSource::embedded(name, bytes, options);
     let mut analysis = dasm_analysis::Config::default();

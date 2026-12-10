@@ -1,4 +1,5 @@
 // 16: rename and comment through the UI, undo, history panel.
+#include <QFileInfo>
 #include <QFocusEvent>
 #include <QLineEdit>
 #include <QListWidget>
@@ -261,6 +262,39 @@ private slots:
         QVERIFY(!rows.empty());
         QCOMPARE(dasm::qstr(rows[0].comment), QStringLiteral("after reopening"));
         QVERIFY(reopened.session().status().can_undo);
+    }
+
+    void selectedProjectKeepsEditsSeparate() {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto binary = QStringLiteral("/usr/bin/true");
+        const auto first = directory.filePath(QStringLiteral("first.dasm"));
+        const auto second = directory.filePath(QStringLiteral("second.dasm"));
+        auto open = [&](const QString &project) {
+            QSignalSpy opened(s_, &SessionObject::opened);
+            win_->openFile(binary, project);
+            return opened.wait(10000);
+        };
+
+        QVERIFY(open(first));
+        QVERIFY(QFileInfo::exists(first));
+        const quint64 address = s_->offsetToAddress(0);
+        s_->queueRename(address, QStringLiteral("first_project_name"));
+        QTRY_COMPARE(nameAt(address), QStringLiteral("first_project_name"));
+
+        QVERIFY(open(second));
+        QVERIFY(QFileInfo::exists(second));
+        QVERIFY(nameAt(address) != QStringLiteral("first_project_name"));
+        QVERIFY(open(first));
+        QCOMPARE(nameAt(address), QStringLiteral("first_project_name"));
+
+        QSignalSpy errors(s_, &SessionObject::errorOccurred);
+        win_->openFile(QStringLiteral("/usr/bin/ls"), first);
+        QVERIFY(errors.wait(10000));
+        QVERIFY(errors.first().first().toString().contains(first));
+        QCOMPARE(nameAt(address), QStringLiteral("first_project_name"));
+        QVERIFY(open(first));
+        QCOMPARE(nameAt(address), QStringLiteral("first_project_name"));
     }
 
     void renameOnPaletteCommandWithoutFileDoesNothing() {
