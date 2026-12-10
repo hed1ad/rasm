@@ -11,6 +11,22 @@ find_package(Qt6 6.8 REQUIRED COMPONENTS Core Gui Widgets Test)
 
 include(FetchContent)
 
+option(DASM_OFFLINE "Build with local CMake and Cargo dependencies" OFF)
+if(DASM_OFFLINE)
+    if(NOT FETCHCONTENT_SOURCE_DIR_CXXQT OR
+       NOT EXISTS "${FETCHCONTENT_SOURCE_DIR_CXXQT}/CMakeLists.txt")
+        message(FATAL_ERROR "DASM_OFFLINE requires FETCHCONTENT_SOURCE_DIR_CXXQT to point to a local cxx-qt-cmake checkout")
+    endif()
+
+    find_package(Corrosion 0.5.2 QUIET)
+    if(NOT Corrosion_FOUND AND (NOT FETCHCONTENT_SOURCE_DIR_CORROSION OR
+       NOT EXISTS "${FETCHCONTENT_SOURCE_DIR_CORROSION}/CMakeLists.txt"))
+        message(FATAL_ERROR "DASM_OFFLINE requires a Corrosion installation or FETCHCONTENT_SOURCE_DIR_CORROSION pointing to a local checkout")
+    endif()
+    set(FETCHCONTENT_FULLY_DISCONNECTED ON)
+    set(DASM_CARGO_MODE FROZEN)
+endif()
+
 # cxx-qt-cmake: keep the tag in sync with cxx-qt in the workspace Cargo.toml.
 FetchContent_Declare(CxxQt
     GIT_REPOSITORY https://github.com/KDAB/cxx-qt-cmake.git
@@ -26,6 +42,7 @@ cxx_qt_import_crate(
     MANIFEST_PATH ${CMAKE_CURRENT_SOURCE_DIR}/../crates/dasm-qt/Cargo.toml
     CRATES dasm-qt
     ${DASM_RUST_FEATURES}
+    ${DASM_CARGO_MODE}
     QT_MODULES Qt::Core Qt::Gui)
 
 # The package is called `dasm-qt` (hyphen) but cxx-qt-cmake derives names
