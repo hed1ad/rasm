@@ -9,6 +9,7 @@
 #include <QLineEdit>
 #include <QElapsedTimer>
 #include <QDragEnterEvent>
+#include <QFileDialog>
 #include <QFileInfo>
 #include <QLabel>
 #include <QListWidget>
@@ -228,6 +229,19 @@ void MainWindow::buildCommands() {
           [this] { palette_->openWith(); });
     c.add("file.open", tr("Open file..."), QKeySequence::Open, this,
           [this] { palette_->openWith(QStringLiteral("open ")); });
+    c.add("file.open_with_project", tr("Open binary with project..."), QKeySequence(), this, [this] {
+        const QString binary = QFileDialog::getOpenFileName(this, tr("Choose a binary"));
+        if (binary.isEmpty()) return;
+
+        QFileDialog dialog(this, tr("Open or create a project"), QString(), tr("dasm projects (*.dasm)"));
+        dialog.setAcceptMode(QFileDialog::AcceptSave);
+        dialog.setFileMode(QFileDialog::AnyFile);
+        dialog.setOption(QFileDialog::DontConfirmOverwrite);
+        dialog.setDefaultSuffix(QStringLiteral("dasm"));
+        dialog.setLabelText(QFileDialog::Accept, tr("Use Project"));
+        dialog.selectFile(QFileInfo(binary).fileName() + QStringLiteral(".dasm"));
+        if (dialog.exec() == QDialog::Accepted) openFile(binary, dialog.selectedFiles().first());
+    });
     c.add("app.quit", tr("Quit"), QKeySequence::Quit, this, [] { qApp->quit(); });
 
     auto *undo = c.add("edit.undo", tr("Undo"), QKeySequence::Undo, this, [this] {
@@ -320,6 +334,7 @@ void MainWindow::buildMenus() {
     };
     QMenu *file = menuBar()->addMenu(tr("&File"));
     addTo(file, "file.open");
+    addTo(file, "file.open_with_project");
     file->addSeparator();
     addTo(file, "app.quit");
     QMenu *edit = menuBar()->addMenu(tr("&Edit"));
@@ -333,10 +348,11 @@ void MainWindow::buildMenus() {
     for (const char *id : {"start.main", "start.imports", "start.strings", "help.about"}) addTo(help, id);
 }
 
-void MainWindow::openFile(const QString &path) {
+void MainWindow::openFile(const QString &path, const QString &project) {
     pendingName_ = QFileInfo(path).fileName();
     statusBar()->showMessage(tr("Opening %1...").arg(path), 3000);
-    session_.openPath(path);
+    if (project.isEmpty()) session_.openPath(path);
+    else session_.openPathWithProject(path, project);
 }
 
 #ifdef DASM_TEST_HOOKS

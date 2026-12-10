@@ -40,6 +40,10 @@ target/release/dasm analyze /usr/bin/ls --project ls.dasm
 build/dasm-gui /usr/bin/ls
 ```
 
+In the GUI, **File → Open binary with project…** lets you select an existing
+`.dasm` file or choose where to create one. Opening a binary directly uses the
+default project in your user data directory.
+
 In the GUI:
 
 | Key | Action |

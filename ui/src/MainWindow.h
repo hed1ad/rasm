@@ -59,7 +59,7 @@ public:
     NavHistory &nav() { return nav_; }
     QListWidget *historyList() { return historyList_; }
 
-    void openFile(const QString &path);
+    void openFile(const QString &path, const QString &project = {});
 #ifdef DASM_TEST_HOOKS
     void openMock();
 #endif
