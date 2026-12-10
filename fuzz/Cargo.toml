@@ -32,12 +32,12 @@ x86 = ["dep:dasm-x86"]
 dasm-core = { path = "../crates/dasm-core" }
 dasm-elf = { path = "../crates/dasm-elf", optional = true }
 dasm-x86 = { path = "../crates/dasm-x86", optional = true }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 libfuzzer-sys = "0.4"
 
 [dev-dependencies]
 dasm-core = { path = "../crates/dasm-core", features = ["mock"] }
-serde = "1.0.229"
+serde = "1.0.230"
 
 [lints.rust]
 unsafe_code = "deny"
