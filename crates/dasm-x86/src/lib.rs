@@ -229,22 +229,40 @@ impl FormatterOutput for TokenOut<'_> {
             kind,
             FormatterTextKind::LabelAddress | FormatterTextKind::FunctionAddress
         );
-        let rip_rel = instruction_operand.is_some()
+        let rip_rel = instruction_operand
+            .is_some_and(|op| instruction.op_kind(op) == OpKind::Memory)
             && instruction.is_ip_rel_memory_operand()
             && instruction.ip_rel_memory_address() == value;
         if branch || rip_rel {
             self.address_token(text, value);
-        } else if kind == FormatterTextKind::Number && looks_like_address(value) {
+            return;
+        }
+        if kind == FormatterTextKind::Number && looks_like_address(value) {
             let target = Address(value);
             if self.symbols.is_mapped(target) {
                 self.tokens
                     .push(Token::linked(TokenKind::Immediate, text, target));
-            } else {
-                self.push(TokenKind::Immediate, text);
+                return;
             }
-        } else {
-            self.write(text, kind);
         }
+
+        let signed_immediate = instruction_operand
+            .filter(|&op| {
+                matches!(
+                    instruction.op_kind(op),
+                    OpKind::Immediate8to16
+                        | OpKind::Immediate8to32
+                        | OpKind::Immediate8to64
+                        | OpKind::Immediate32to64
+                )
+            })
+            .map(|op| instruction.immediate(op) as i64);
+        if let Some(value) = signed_immediate.filter(|&value| value < 0) {
+            self.push(TokenKind::Immediate, &value.to_string());
+            return;
+        }
+
+        self.write(text, kind);
     }
 }
 

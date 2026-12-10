@@ -4,6 +4,7 @@ use std::process::Command;
 use dasm_core::{
     Address, Arch, DecodeError, Flow, NoSymbols, SymbolLookup, Target, TokenKind, XrefKind,
 };
+use iced_x86::OpKind;
 use proptest::prelude::*;
 
 use crate::X86_64;
@@ -181,8 +182,37 @@ impl SymbolLookup for Syms {
         (a == Address(0x1010)).then(|| "callee".to_owned())
     }
     fn is_mapped(&self, a: Address) -> bool {
-        a.get() < 0x2000
+        a.get() < 0x2000 || a == Address(0xffff_ffff_8000_1000)
     }
+}
+
+#[test]
+fn renders_negative_sign_extended_immediates() {
+    for (bytes, expected) in [
+        (&[0x48, 0x83, 0xe4, 0xf0][..], "and rsp, -16"),
+        (
+            &[0x48, 0x81, 0xe4, 0xf0, 0xff, 0xff, 0xff][..],
+            "and rsp, -16",
+        ),
+        (&[0x83, 0xc0, 0xff][..], "add eax, -1"),
+        (&[0x66, 0x83, 0xc0, 0xff][..], "add ax, -1"),
+        (&[0xb0, 0xff][..], "mov al, 0xff"),
+        (&[0x48, 0x83, 0xc0, 0x10][..], "add rax, 0x10"),
+    ] {
+        assert_eq!(text(bytes), expected);
+    }
+}
+
+#[test]
+fn sign_extended_address_keeps_its_link() {
+    let rendered = X86_64
+        .render(&[0x48, 0xc7, 0xc0, 0x00, 0x10, 0x00, 0x80], A, &Syms)
+        .unwrap();
+    assert_eq!(rendered.operands_text(), "rax, 0xffffffff80001000");
+    assert_eq!(
+        rendered.operands.last().unwrap().target,
+        Some(Address(0xffff_ffff_8000_1000))
+    );
 }
 
 #[test]
@@ -240,6 +270,35 @@ fn norm(s: &str) -> String {
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .replace("0x", "")
+}
+
+// Objdump displays sign-extended immediates as unsigned hex at the
+// effective operand width. Compare the same value in decimal for those operands.
+fn normalize_objdump_immediate(line: &ObjLine) -> String {
+    let normalized = norm(&line.text);
+    let Ok(insn) = crate::decode_raw(&line.bytes, Address(line.addr)) else {
+        return normalized;
+    };
+    let Some(op) = insn.op_count().checked_sub(1) else {
+        return normalized;
+    };
+    let mask = match insn.op_kind(op) {
+        OpKind::Immediate8to16 => u64::from(u16::MAX),
+        OpKind::Immediate8to32 => u64::from(u32::MAX),
+        OpKind::Immediate8to64 | OpKind::Immediate32to64 => u64::MAX,
+        _ => return normalized,
+    };
+    let signed = insn.immediate(op) as i64;
+    if signed >= 0 {
+        return normalized;
+    }
+    let Some(prefix) = line
+        .text
+        .strip_suffix(&format!("0x{:x}", signed as u64 & mask))
+    else {
+        return normalized;
+    };
+    format!("{}{signed}", norm(prefix))
 }
 
 struct ObjLine {
@@ -353,7 +412,7 @@ fn matches_objdump_on_usr_bin_ls() {
                 } else {
                     format!("{} {}", r.mnemonic, r.operands_text())
                 };
-                if norm(&ours) != norm(&l.text) {
+                if norm(&ours) != normalize_objdump_immediate(l) {
                     text_bad += 1;
                     let key = l.text.split_whitespace().next().unwrap_or("").to_owned();
                     let e = kinds.entry(key).or_insert((0, String::new()));
